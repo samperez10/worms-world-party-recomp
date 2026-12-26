@@ -1,0 +1,43 @@
+name: WWP Host Lift & Tests
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ninja-build cmake innoextract
+          pip install pefile capstone unicorn
+      - name: Download and extract WWP GOG installer from private release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p inputs/wwp_raw
+          gh release download assets-wwp -p "Worms World Party Remastered GOG 1.1.34.exe" -D inputs/wwp_raw
+          innoextract --silent --output-dir inputs/wwp_raw "inputs/wwp_raw/Worms World Party Remastered GOG 1.1.34.exe"
+          mv inputs/wwp_raw/app inputs/wwp
+          rm -rf inputs/wwp_raw
+      - name: Lift w2.exe + Landgen.exe and verify SIMD parity
+        run: |
+          python3 tools/wwp_lift.py inputs/wwp -o generated
+          python3 tests/compare_simd.py generated
+      - name: Build host runner and run CTest suite
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DWWP_ASSETS="$PWD/inputs/wwp"
+          cmake --build build -j4
+          ctest --test-dir build --output-on-failure

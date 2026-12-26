@@ -1,0 +1,117 @@
+name: Build Worms World Party Android APK
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wwp-android-apk
+  cancel-in-progress: false
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+      - name: Install toolchain, extract GOG installer, and lift binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y ccache ffmpeg ninja-build innoextract
+          pip install pefile capstone
+          mkdir -p inputs/wwp_raw
+          gh release download assets-wwp -p "Worms World Party Remastered GOG 1.1.34.exe" -D inputs/wwp_raw
+          innoextract --silent --output-dir inputs/wwp_raw "inputs/wwp_raw/Worms World Party Remastered GOG 1.1.34.exe"
+          mv inputs/wwp_raw/app inputs/wwp
+          rm -rf inputs/wwp_raw
+          python3 tools/wwp_lift.py inputs/wwp -o generated
+          python3 tools/pack_android_assets.py inputs/wwp inputs/android_assets/wwp \
+            --image-bin generated/exe/image.bin \
+            --landgen-bin generated/landgen/image.bin
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.1.10909125" "cmake;3.22.1" "platforms;android-34" "build-tools;34.0.0"
+      - name: Cache native ccache objects
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: wwp-ndk-ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'runtime/**', 'android/app/src/main/cpp/**') }}
+          restore-keys: |
+            wwp-ndk-ccache-${{ runner.os }}-
+      - name: Assemble and verify signed ARM64 APK
+        env:
+          CCACHE_ENABLED: '1'
+          CCACHE_MAXSIZE: 1G
+          ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/wwp_recomp.p12
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          umask 077
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$ANDROID_KEYSTORE_PATH"
+          gradle -p android :app:assembleRelease --no-daemon
+          cp android/app/build/outputs/apk/release/app-release.apk worms-world-party-arm64.apk
+          apk=worms-world-party-arm64.apk
+          ls -lh "$apk"
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          "$tools/apksigner" verify --print-certs "$apk"
+          "$tools/aapt2" dump badging "$apk" | grep -F "package: name='com.wormsworldparty.recomp' versionCode='$GITHUB_RUN_NUMBER'"
+          unzip -t "$apk" lib/arm64-v8a/libwormsworldparty.so
+          unzip -t "$apk" assets/wwp/exe/image.bin
+          unzip -t "$apk" assets/wwp/landgen/image.bin
+          unzip -t "$apk" assets/wwp/dir_index.txt
+          python3 - "$apk" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              names = set(z.namelist())
+              di = z.read("assets/wwp/dir_index.txt").decode("utf-8")
+              missing = []
+              total = 0
+              for line in di.splitlines():
+                  if not line.startswith("F\t"):
+                      continue
+                  parts = line.split("\t")
+                  rel_dir, fname = parts[1], parts[2]
+                  entry = f"assets/wwp/assets/{rel_dir}/{fname}" if rel_dir else f"assets/wwp/assets/{fname}"
+                  total += 1
+                  if entry not in names:
+                      missing.append(entry)
+              print(f"Verified {total} indexed assets in APK ({len(missing)} missing)")
+              if missing:
+                  print("ERROR: missing assets:", missing[:10])
+                  sys.exit(1)
+          PY
+      - name: Publish signed APK to latest-apk release
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view latest-apk >/dev/null 2>&1; then
+            gh release create latest-apk --title 'Worms World Party Remastered (Android ARM64)' --notes 'Signed Android ARM64 release APK built from static recompilation of Worms World Party Remastered (GOG v1.1.34).' --latest
+          fi
+          for attempt in 1 2 3; do
+            echo "Uploading worms-world-party-arm64.apk (attempt ${attempt}/3)..."
+            if timeout 240 gh release upload latest-apk worms-world-party-arm64.apk --clobber; then
+              gh release edit latest-apk --latest
+              exit 0
+            fi
+            echo "Upload attempt ${attempt} failed; retrying in 10s..."
+            sleep 10
+          done
+          echo "ERROR: Failed to upload APK after 3 attempts" >&2
+          exit 1

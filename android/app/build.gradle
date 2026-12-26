@@ -1,0 +1,68 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+}
+
+android {
+    namespace 'com.wormsworldparty.recomp'
+    compileSdk 34
+    ndkVersion '26.1.10909125'
+
+    defaultConfig {
+        applicationId 'com.wormsworldparty.recomp'
+        minSdk 26
+        targetSdk 34
+        versionCode = (System.getenv('GITHUB_RUN_NUMBER') ?: '1').toInteger()
+        versionName "1.0.0"
+        ndk { abiFilters 'arm64-v8a' }
+        externalNativeBuild {
+            cmake {
+                if (System.getenv('CCACHE_ENABLED') == '1') {
+                    arguments '-DCMAKE_C_COMPILER_LAUNCHER=ccache'
+                }
+            }
+        }
+    }
+
+    sourceSets.main {
+        assets.srcDir rootProject.file('../inputs/android_assets')
+    }
+
+    androidResources {
+        // Keep lossless FLAC, mapped PE images, and incompressible .dat archives uncompressed
+        // for zero-copy mmap O(1) random-access streaming without zlib re-inflation stalls.
+        noCompress += ['flac', 'bin', 'dat']
+        ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+    }
+
+    externalNativeBuild {
+        cmake {
+            path rootProject.file('../CMakeLists.txt')
+            version '3.22.1'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = '17' }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.13.1'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3'
+    implementation 'com.github.swordfish90:radialgamepad:2.0.0'
+}
+
+if (System.getenv('ANDROID_KEYSTORE_PATH')) {
+    android.signingConfigs.create('release') {
+        storeFile file(System.getenv('ANDROID_KEYSTORE_PATH'))
+        storeType 'PKCS12'
+        storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+        keyAlias System.getenv('ANDROID_KEY_ALIAS') ?: 'wwp_recomp'
+        keyPassword System.getenv('ANDROID_KEYSTORE_PASSWORD')
+    }
+    android.buildTypes.debug.signingConfig = android.signingConfigs.release
+    android.buildTypes.release.signingConfig = android.signingConfigs.release
+}

@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Classic Worms Hand Grenade: ribbed body, fuse neck, spoon lever & pull-pin ring -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M11.2,8.6 C7.7,8.6 5.4,11.2 5.4,14.7 C5.4,18.2 7.7,20.6 11.2,20.6 C14.7,20.6 17.0,18.2 17.0,14.7 C17.0,11.2 14.7,8.6 11.2,8.6 Z" />
+    <!-- Pineapple grid ribs -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.6"
+        android:strokeLineCap="round"
+        android:pathData="M5.8,14.7 L16.6,14.7 M11.2,9.0 L11.2,20.2" />
+    <!-- Top fuse collar & cap -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M9.2,8.4 L9.2,5.6 L13.2,5.6 L13.2,8.4 M8.0,5.6 L14.2,5.6" />
+    <!-- Safety spoon lever -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.9"
+        android:strokeLineCap="round"
+        android:pathData="M8.0,5.6 C6.0,6.0 4.6,7.6 4.2,10.0" />
+    <!-- Pull-pin stem & ring -->
+    <path
+        android:fillColor="@android:color/transparent"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="1.8"
+        android:strokeLineCap="round"
+        android:pathData="M13.4,6.2 L15.4,6.2 M17.4,4.2 A2.0,2.0 0 1,0 17.4,8.2 A2.0,2.0 0 1,0 17.4,4.2 Z" />
+</vector>

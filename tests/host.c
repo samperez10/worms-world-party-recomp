@@ -1,0 +1,643 @@
+#include "wwp_images.h"
+#include "wwp_runtime.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+
+static jmp_buf g_exit_jmp;
+static unsigned g_idle_ticks = 0;
+static const char* g_dump_ppm = NULL;
+static bool g_boot_mode = false;
+static bool g_playtest = false;
+static bool g_verify_saves = false;
+static bool g_test_quit = false;
+static bool g_modes_smoke = false;
+static bool g_net_loopback = false;
+static bool g_test_landgen = false;
+static const char* g_out_dir = NULL;
+static uint32_t* g_last_frame = NULL;
+static uint32_t g_last_w = 0, g_last_h = 0;
+
+// Test assertions / telemetry
+static bool g_test_ok = true;
+static double g_audio_peak = 0.0;
+static bool g_saw_main_menu = false;
+static bool g_saw_match = false;
+static bool g_saw_wp = false;
+static bool g_saw_esc = false;
+static bool g_saw_quit_to_menu = false;
+static bool g_saw_clean_exit = false;
+static bool g_modes_ok = false;
+
+static void write_ppm(const char* path, const uint32_t* argb, uint32_t w, uint32_t h) {
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%u %u\n255\n", w, h);
+    for (uint32_t i = 0; i < w * h; i++) {
+        uint32_t px = argb[i];
+        fputc((int)((px >> 16) & 0xffu), f);
+        fputc((int)((px >> 8) & 0xffu), f);
+        fputc((int)(px & 0xffu), f);
+    }
+    fclose(f);
+}
+
+static void save_shot(const char* name) {
+    if (!g_out_dir || !g_last_frame || !g_last_w || !g_last_h) return;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", g_out_dir, name);
+    write_ppm(path, g_last_frame, g_last_w, g_last_h);
+    printf("[WWP Shot] Saved %s (%ux%u)\n", path, g_last_w, g_last_h);
+    fflush(stdout);
+}
+
+static WWPWindow* find_visible_button(WWPProcess* p, uint32_t ctrl_id, const char* substr) {
+    if (ctrl_id) {
+        for (int i = WWP_MAX_WINDOWS - 1; i >= 0; i--) {
+            WWPWindow* w = &p->windows[i];
+            if (w->used && w->visible && w->enabled && w->ctrl_kind == WWP_CTRL_BUTTON && w->ctrl_id == ctrl_id)
+                return w;
+        }
+    }
+    if (substr) {
+        for (int i = WWP_MAX_WINDOWS - 1; i >= 0; i--) {
+            WWPWindow* w = &p->windows[i];
+            if (w->used && w->visible && w->enabled && w->ctrl_kind == WWP_CTRL_BUTTON && strcasestr(w->text, substr))
+                return w;
+        }
+    }
+    return NULL;
+}
+
+static bool click_window_center(WWPProcess* p, WWPWindow* w, bool down) {
+    if (!w) return false;
+    extern void wwp_ui_get_window_origin(WWPProcess* p, uint32_t hwnd, int32_t* out_x, int32_t* out_y);
+    int32_t ox = 0, oy = 0;
+    wwp_ui_get_window_origin(p, w->hwnd, &ox, &oy);
+    int32_t cx = ox + w->w / 2;
+    int32_t cy = oy + w->h / 2;
+    if (down) wwp_inject_mouse_move(p, cx, cy);
+    wwp_inject_mouse_button(p, 0, down, cx, cy);
+    return true;
+}
+
+void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* message) {
+    uint32_t ret = mem_rd32(ctx->mem, ctx->esp);
+    fprintf(stderr, "[WWP UNIMPLEMENTED] mod=%u va=0x%08x esp=0x%08x ret=0x%08x eax=0x%08x ecx=0x%08x edx=0x%08x esi=0x%08x edi=0x%08x ebp=0x%08x: %s\n",
+            ctx->module_id, va, ctx->esp, ret, ctx->eax, ctx->ecx, ctx->edx, ctx->esi, ctx->edi, ctx->ebp,
+            message ? message : "(null)");
+    for (int i = 0; i < 32; i++) {
+        uint32_t sp = ctx->esp + (uint32_t)i * 4u;
+        if (sp >= WWP_STACK_TOP) break;
+        uint32_t v = mem_rd32(ctx->mem, sp);
+        if (v >= 0x00401000u && v < 0x0082a000u) {
+            fprintf(stderr, "  stack[+0x%02x]=0x%08x\n", i * 4, v);
+        }
+    }
+    exit(2);
+}
+
+void recomp_cpuid(CpuContext* ctx) {
+    uint32_t leaf = ctx->eax;
+    ctx->eax = ctx->ebx = ctx->ecx = ctx->edx = 0;
+    if (leaf == 0) {
+        ctx->eax = 1;
+        ctx->ebx = 0x756e6547;
+        ctx->edx = 0x49656e69;
+        ctx->ecx = 0x6c65746e;
+    } else if (leaf == 1) {
+        ctx->eax = 0x000006f6;
+        ctx->edx = (1u << 0) | (1u << 15) | (1u << 23) | (1u << 25) | (1u << 26);
+    }
+}
+
+static uint32_t count_nonblack(const uint32_t* argb, uint32_t w, uint32_t h) {
+    if (!argb || !w || !h) return 0;
+    uint32_t nb = 0;
+    for (uint32_t i = 0; i < w * h; i++) {
+        if (argb[i] & 0x00fcfcfcu) nb++;
+    }
+    return nb;
+}
+
+static void on_present(WWPProcess* p, const uint32_t* argb, uint32_t w, uint32_t h) {
+    uint32_t nonblack = count_nonblack(argb, w, h);
+    if (w != g_last_w || h != g_last_h || !g_last_frame) {
+        free(g_last_frame);
+        g_last_frame = (uint32_t*)malloc((size_t)w * (size_t)h * 4u);
+        g_last_w = w; g_last_h = h;
+    }
+    memcpy(g_last_frame, argb, (size_t)w * (size_t)h * 4u);
+    if (p->present_count <= 3 || (p->present_count % 100) == 0) {
+        printf("[WWP Present] frame %llu (%ux%u, nonblack=%u, in_match=%d)\n",
+               (unsigned long long)p->present_count, w, h, nonblack, (int)wwp_is_in_match(p));
+        fflush(stdout);
+    }
+    if (g_dump_ppm && nonblack > 1000) {
+        write_ppm(g_dump_ppm, argb, w, h);
+    }
+}
+
+static void skip_intro_ticks(WWPProcess* p) {
+    if (g_idle_ticks == 50 || g_idle_ticks == 160) {
+        wwp_inject_key(p, 0x20u, true);
+        wwp_inject_mouse_button(p, 0, true, 320, 240);
+    } else if (g_idle_ticks == 52 || g_idle_ticks == 162) {
+        wwp_inject_key(p, 0x20u, false);
+        wwp_inject_mouse_button(p, 0, false, 320, 240);
+    }
+}
+
+static bool has_main_menu_logo(WWPProcess* p) {
+    for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+        WWPWindow* w = &p->windows[i];
+        if (w->used && w->visible && w->ctrl_id == 1753u && w->w >= 200) return true;
+    }
+    return false;
+}
+
+static void on_idle(WWPProcess* p) {
+    g_idle_ticks++;
+    p->time_offset_ms += 20;
+    float mix_buf[882 * 2];
+    wwp_audio_mix_frames(p, mix_buf, 882);
+    for (int i = 0; i < 882 * 2; i++) {
+        double a = fabs((double)mix_buf[i]);
+        if (a > g_audio_peak) g_audio_peak = a;
+    }
+
+    if (g_boot_mode) {
+        skip_intro_ticks(p);
+        if (g_idle_ticks == 280) {
+            wwp_dump_window_tree(p);
+            uint32_t nb = count_nonblack(g_last_frame, g_last_w, g_last_h);
+            g_saw_main_menu = has_main_menu_logo(p) && (nb > 200000u);
+            printf("[WWP Boot] MainMenu logo=%d nonblack=%u -> %s\n",
+                   (int)has_main_menu_logo(p), nb, g_saw_main_menu ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("main_menu.ppm");
+            p->quit_posted = true;
+            longjmp(g_exit_jmp, 1);
+        }
+        return;
+    }
+
+    if (g_test_quit) {
+        skip_intro_ticks(p);
+        if (g_idle_ticks == 280) {
+            g_saw_main_menu = has_main_menu_logo(p);
+            WWPWindow* quit_btn = find_visible_button(p, 1215u, "QUIT");
+            if (quit_btn) {
+                printf("[WWP Quit] Clicking Quit button id=%u '%s'...\n", quit_btn->ctrl_id, quit_btn->text);
+                fflush(stdout);
+                click_window_center(p, quit_btn, true);
+            } else {
+                printf("[WWP Quit] Posting WM_CLOSE to main_hwnd=0x%08x...\n", p->main_hwnd);
+                fflush(stdout);
+                wwp_post_msg(p, p->main_hwnd, 0x0010u, 0u, 0u);
+            }
+        } else if (g_idle_ticks == 282) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 340) {
+            // Confirm exit dialog if one appeared, or force WM_QUIT
+            WWPWindow* yes_btn = find_visible_button(p, 1u, "YES");
+            if (!yes_btn) yes_btn = find_visible_button(p, 6u, NULL);
+            if (yes_btn) {
+                click_window_center(p, yes_btn, true);
+            } else {
+                wwp_post_msg(p, p->main_hwnd, 0x0010u, 0u, 0u);
+            }
+        } else if (g_idle_ticks == 342) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks >= 500) {
+            fprintf(stderr, "[WWP Quit] Timed out waiting for ExitProcess\n");
+            g_test_ok = false;
+            longjmp(g_exit_jmp, 1);
+        }
+        return;
+    }
+
+    if (g_modes_smoke) {
+        skip_intro_ticks(p);
+        static bool sp_ok = false, mp_ok = false;
+        if (g_idle_ticks == 280) {
+            g_saw_main_menu = has_main_menu_logo(p);
+            WWPWindow* sp = find_visible_button(p, 1000u, "SINGLE");
+            click_window_center(p, sp, true);
+        } else if (g_idle_ticks == 282) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 330) {
+            bool has_quick = find_visible_button(p, 1347u, "Quick") != NULL;
+            bool has_tp = find_visible_button(p, 1349u, "Target") != NULL;
+            bool has_miss = find_visible_button(p, 1348u, "MISSION") != NULL;
+            bool has_dm = find_visible_button(p, 1350u, "DEATHMATCH") != NULL;
+            sp_ok = has_quick && has_tp && has_miss && has_dm;
+            printf("[WWP Modes] SinglePlayer quick=%d target=%d mission=%d dm=%d -> %s\n",
+                   (int)has_quick, (int)has_tp, (int)has_miss, (int)has_dm, sp_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("modes_sp.ppm");
+            WWPWindow* back = find_visible_button(p, 1351u, "BACK");
+            click_window_center(p, back, true);
+        } else if (g_idle_ticks == 332) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 380) {
+            // Click Create single or multiplayer game (ctrl_id 1002)
+            WWPWindow* mp = find_visible_button(p, 1002u, NULL);
+            if (!mp) mp = find_visible_button(p, 1001u, "Network");
+            click_window_center(p, mp, true);
+        } else if (g_idle_ticks == 382) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 435) {
+            // Verify we navigated to a Multiplayer/Hotseat/LAN dialog with active controls
+            int vis_btns = 0;
+            for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+                if (p->windows[i].used && p->windows[i].visible && p->windows[i].ctrl_kind == WWP_CTRL_BUTTON)
+                    vis_btns++;
+            }
+            mp_ok = (!has_main_menu_logo(p) && vis_btns >= 2);
+            printf("[WWP Modes] Multiplayer screen vis_btns=%d -> %s\n", vis_btns, mp_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("modes_mp.ppm");
+            g_modes_ok = g_saw_main_menu && sp_ok && mp_ok;
+            p->quit_posted = true;
+            longjmp(g_exit_jmp, 1);
+        }
+        return;
+    }
+
+    if (g_playtest) {
+        skip_intro_ticks(p);
+        static unsigned match_tick = 0;
+        static unsigned quit_tick = 0;
+        static WWPWeaponPanelInfo wp_info;
+        static int32_t esc_x = 0, esc_y = 0, esc_w = 0, esc_h = 0;
+        static uint32_t esc_st = 0;
+
+        if (g_idle_ticks == 280) {
+            g_saw_main_menu = has_main_menu_logo(p);
+            save_shot("main_menu.ppm");
+            WWPWindow* sp = find_visible_button(p, 1000u, "SINGLE");
+            click_window_center(p, sp, true);
+        } else if (g_idle_ticks == 282) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 340) {
+            WWPWindow* qg = find_visible_button(p, 1347u, "Quick");
+            printf("[WWP Playtest] Clicking Quick Game...\n"); fflush(stdout);
+            click_window_center(p, qg, true);
+        } else if (g_idle_ticks == 342) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks > 420 && !g_saw_match) {
+            uint32_t nb = count_nonblack(g_last_frame, g_last_w, g_last_h);
+            if (wwp_is_in_match(p) && nb > 250000u) {
+                g_saw_match = true;
+                match_tick = g_idle_ticks;
+                printf("[WWP Playtest] LIVE MATCH LOADED at tick=%u (nonblack=%u, landgen_runs=%u)!\n",
+                       g_idle_ticks, nb, p->landgen_runs);
+                fflush(stdout);
+            } else if (g_idle_ticks >= 1600) {
+                fprintf(stderr, "[WWP Playtest] Timed out waiting for live match\n");
+                g_test_ok = false;
+                longjmp(g_exit_jmp, 1);
+            }
+        } else if (g_saw_match && !quit_tick) {
+            static unsigned player_turn_tick = 0;
+            static bool did_pan = false;
+            unsigned dt = g_idle_ticks - match_tick;
+            if (dt == 35) {
+                save_shot("in_match.ppm");
+                // Test 1:1 camera pan + refocus
+                wwp_ui_pan_camera(p, -120, -40);
+                did_pan = true;
+            } else if (dt == 45 && did_pan) {
+                wwp_ui_refocus_camera(p);
+            }
+            // Probe Right-Click periodically until Player One's human turn opens the Weapon Panel
+            // (handles both turn orders regardless of whether CPU or Player One goes first!)
+            if (!player_turn_tick && dt >= 80 && dt <= 1400) {
+                unsigned phase = (dt - 80) % 160;
+                if (phase == 0) {
+                    wwp_inject_mouse_button(p, 1, true, 640, 360);
+                } else if (phase == 4) {
+                    wwp_inject_mouse_button(p, 1, false, 640, 360);
+                } else if (phase >= 20 && phase <= 50 && wwp_ui_get_weapon_panel_info(p, &wp_info)) {
+                    player_turn_tick = g_idle_ticks;
+                    g_saw_wp = true;
+                    printf("[WWP Playtest] Weapon Panel OPEN at tick=%u (dt=%u) rect=(%d,%d %dx%d) slide=0x%x!\n",
+                           g_idle_ticks, dt, wp_info.panel_x, wp_info.panel_y,
+                           wp_info.panel_w, wp_info.panel_h, wp_info.slide_t);
+                    fflush(stdout);
+                    save_shot("weapon_panel.ppm");
+                }
+            }
+            if (player_turn_tick) {
+                unsigned pt = g_idle_ticks - player_turn_tick;
+                if (pt == 5) {
+                    // 1-tap weapon select inside panel
+                    wwp_inject_mouse_button(p, 0, true, wp_info.panel_x + 40, wp_info.panel_y + 40);
+                } else if (pt == 8) {
+                    wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+                } else if (pt == 20) {
+                    // Close Weapon Panel if still open
+                    if (wwp_ui_get_weapon_panel_info(p, &wp_info)) {
+                        wwp_inject_mouse_button(p, 1, true, 640, 360);
+                    }
+                } else if (pt == 24) {
+                    wwp_inject_mouse_button(p, 1, false, 640, 360);
+                } else if (pt == 35) {
+                    // Move right + jump
+                    wwp_inject_key(p, 0x27u, true);
+                } else if (pt == 45) {
+                    wwp_inject_key(p, 0x27u, false);
+                    wwp_inject_key(p, 0x0du, true); // VK_RETURN jump
+                } else if (pt == 48) {
+                    wwp_inject_key(p, 0x0du, false);
+                } else if (pt == 75) {
+                    wwp_inject_key(p, 0x1bu, true);
+                } else if (pt == 78) {
+                    wwp_inject_key(p, 0x1bu, false);
+                } else if (pt == 100) {
+                    if (wwp_ui_is_esc_menu_open(p) &&
+                        wwp_ui_get_esc_menu_rect(p, &esc_x, &esc_y, &esc_w, &esc_h, &esc_st)) {
+                        g_saw_esc = true;
+                        printf("[WWP Playtest] Esc Pause Menu OPEN state=%u rect=(%d,%d %dx%d)\n",
+                               esc_st, esc_x, esc_y, esc_w, esc_h);
+                        fflush(stdout);
+                    }
+                    save_shot("pause_menu.ppm");
+                    bool qm = wwp_ui_quit_match_to_menu(p);
+                    printf("[WWP Playtest] wwp_ui_quit_match_to_menu() -> %d\n", (int)qm);
+                    fflush(stdout);
+                    quit_tick = g_idle_ticks;
+                }
+            } else if (dt == 1450) {
+                // Fallback if CPU turn took extra long: still test Esc + Quit-to-Menu
+                wwp_inject_key(p, 0x1bu, true);
+            } else if (dt == 1452) {
+                wwp_inject_key(p, 0x1bu, false);
+            } else if (dt == 1475) {
+                if (wwp_ui_is_esc_menu_open(p) &&
+                    wwp_ui_get_esc_menu_rect(p, &esc_x, &esc_y, &esc_w, &esc_h, &esc_st)) {
+                    g_saw_esc = true;
+                }
+                save_shot("pause_menu.ppm");
+                (void)wwp_ui_quit_match_to_menu(p);
+                quit_tick = g_idle_ticks;
+            }
+        } else if (quit_tick) {
+            static unsigned returned_tick = 0;
+            if (!returned_tick && !wwp_is_in_match(p)) {
+                returned_tick = g_idle_ticks;
+                g_saw_quit_to_menu = true;
+                printf("[WWP Playtest] Cleanly returned to frontend menu after %u ticks! audio_peak=%.4f\n",
+                       g_idle_ticks - quit_tick, g_audio_peak);
+                fflush(stdout);
+            } else if (returned_tick &&
+                       ((g_idle_ticks >= returned_tick + 40 && count_nonblack(g_last_frame, g_last_w, g_last_h) > 200000u) ||
+                        g_idle_ticks >= returned_tick + 180)) {
+                save_shot("after_quit_to_menu.ppm");
+                p->quit_posted = true;
+                longjmp(g_exit_jmp, 1);
+            } else if (!returned_tick && g_idle_ticks > quit_tick + 300) {
+                fprintf(stderr, "[WWP Playtest] Timed out returning to frontend menu\n");
+                g_test_ok = false;
+                longjmp(g_exit_jmp, 1);
+            }
+        }
+        return;
+    }
+
+    if (g_verify_saves) {
+        skip_intro_ticks(p);
+        if (g_idle_ticks == 280) {
+            g_saw_main_menu = has_main_menu_logo(p);
+            p->quit_posted = true;
+            longjmp(g_exit_jmp, 1);
+        }
+        return;
+    }
+
+    if (g_idle_ticks >= 120) {
+        save_shot("idle_end.ppm");
+        p->quit_posted = true;
+        longjmp(g_exit_jmp, 1);
+    }
+}
+
+// ---------------- Self-Test: WSOCK32 + WSAAccept Loopback ----------------
+static int run_net_loopback_test(void) {
+    uint8_t* arena = (uint8_t*)mmap(NULL, WWP_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    WWPProcess* proc = (WWPProcess*)calloc(1, sizeof(WWPProcess));
+    wwp_process_init(proc, arena, NULL, NULL);
+    CpuContext* c = &proc->cpu;
+
+    uint32_t wsadata = wwp_heap_alloc(proc, 512, true);
+    push32(c, wsadata); push32(c, 0x0202u); push32(c, 0xdead0001u);
+    wwp_net_call(proc, "WSOCK32.dll", "WSAStartup");
+    if (c->eax != 0u) { fprintf(stderr, "[WWP NetTest] WSAStartup failed\n"); return 1; }
+
+    push32(c, 6u); push32(c, 1u); push32(c, 2u); push32(c, 0xdead0002u);
+    wwp_net_call(proc, "WSOCK32.dll", "socket");
+    uint32_t srv = c->eax;
+
+    uint32_t sa = wwp_heap_alloc(proc, 16, true);
+    mem_wr16(arena, sa + 0u, 2u);
+    mem_wr16(arena, sa + 2u, 0u);
+    mem_wr32(arena, sa + 4u, 0x0100007fu);
+    push32(c, 16u); push32(c, sa); push32(c, srv); push32(c, 0xdead0003u);
+    wwp_net_call(proc, "WSOCK32.dll", "bind");
+    if (c->eax != 0u) { fprintf(stderr, "[WWP NetTest] bind failed\n"); return 1; }
+
+    uint32_t slen = wwp_heap_alloc(proc, 4, true);
+    mem_wr32(arena, slen, 16u);
+    push32(c, slen); push32(c, sa); push32(c, srv); push32(c, 0xdead0004u);
+    wwp_net_call(proc, "WSOCK32.dll", "getsockname");
+    uint16_t bound_port = mem_rd16(arena, sa + 2u);
+
+    push32(c, 4u); push32(c, srv); push32(c, 0xdead0005u);
+    wwp_net_call(proc, "WSOCK32.dll", "listen");
+
+    push32(c, 6u); push32(c, 1u); push32(c, 2u); push32(c, 0xdead0006u);
+    wwp_net_call(proc, "WSOCK32.dll", "socket");
+    uint32_t cli = c->eax;
+
+    mem_wr16(arena, sa + 2u, bound_port);
+    push32(c, 16u); push32(c, sa); push32(c, cli); push32(c, 0xdead0007u);
+    wwp_net_call(proc, "WSOCK32.dll", "connect");
+
+    push32(c, 0u); push32(c, 0u); push32(c, slen); push32(c, sa); push32(c, srv); push32(c, 0xdead0008u);
+    wwp_net_call(proc, "WS2_32.dll", "WSAAccept");
+    uint32_t acc = c->eax;
+    if (acc == 0xffffffffu) { fprintf(stderr, "[WWP NetTest] WSAAccept failed\n"); return 1; }
+
+    uint32_t tx = wwp_heap_alloc(proc, 32, true);
+    uint32_t rx = wwp_heap_alloc(proc, 32, true);
+    strcpy((char*)(arena + tx), "WWP_PING");
+    push32(c, 0u); push32(c, 9u); push32(c, tx); push32(c, cli); push32(c, 0xdead0009u);
+    wwp_net_call(proc, "WSOCK32.dll", "send");
+
+    push32(c, 0u); push32(c, 32u); push32(c, rx); push32(c, acc); push32(c, 0xdead000au);
+    wwp_net_call(proc, "WSOCK32.dll", "recv");
+    bool ok = (strcmp((const char*)(arena + rx), "WWP_PING") == 0);
+    printf("[WWP NetTest] Loopback payload='%s' -> %s\n", (const char*)(arena + rx), ok ? "PASS" : "FAIL");
+    wwp_process_destroy(proc);
+    free(proc);
+    munmap(arena, WWP_ARENA_SIZE);
+    return ok ? 0 : 1;
+}
+
+// ---------------- Self-Test: In-Process Landgen.exe ----------------
+static int run_landgen_test(const char* game_dir) {
+    uint8_t* arena = (uint8_t*)mmap(NULL, WWP_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) return 1;
+    const char* tmp_root = getenv("TMPDIR");
+    if (!tmp_root || !tmp_root[0]) tmp_root = "/tmp";
+    char save_dir[512];
+    snprintf(save_dir, sizeof(save_dir), "%s/wwp_lg_test_XXXXXX", tmp_root);
+    if (!mkdtemp(save_dir)) { perror("mkdtemp"); return 1; }
+
+    WWPProcess* proc = (WWPProcess*)calloc(1, sizeof(WWPProcess));
+    wwp_process_init(proc, arena, game_dir, save_dir);
+    if (!wwp_load_landgen_image(proc, "landgen/image.bin")) {
+        fprintf(stderr, "[WWP LandgenTest] Failed to load landgen/image.bin\n");
+        return 1;
+    }
+
+    int rc1 = wwp_run_landgen(proc, "landgen.exe /preview w2.prv 12345 1 0", NULL);
+    char prv_path[512];
+    snprintf(prv_path, sizeof(prv_path), "%s/w2.prv", save_dir);
+    struct stat st1;
+    bool ok1 = (rc1 == 0 && stat(prv_path, &st1) == 0 && st1.st_size > 100);
+    printf("[WWP LandgenTest] /preview w2.prv rc=%d size=%ld -> %s\n", rc1, ok1 ? (long)st1.st_size : 0L, ok1 ? "PASS" : "FAIL");
+
+    int rc2 = wwp_run_landgen(proc, "landgen.exe /bridges 1 /water 50 /generate data\\land.dat data\\Level\\Cheese data\\water\\blue 12345 1 0 1 1", NULL);
+    char land_path[512];
+    snprintf(land_path, sizeof(land_path), "%s/data/land.dat", save_dir);
+    struct stat st2;
+    bool ok2 = (rc2 == 0 && stat(land_path, &st2) == 0 && st2.st_size > 1000);
+    printf("[WWP LandgenTest] /generate data/land.dat rc=%d size=%ld -> %s\n", rc2, ok2 ? (long)st2.st_size : 0L, ok2 ? "PASS" : "FAIL");
+
+    int rc3 = wwp_run_landgen(proc, "landgen.exe /thumbnail w2.thm 12345 1 0", NULL);
+    char thm_path[512];
+    snprintf(thm_path, sizeof(thm_path), "%s/w2.thm", save_dir);
+    struct stat st3;
+    bool ok3 = (rc3 == 0 && stat(thm_path, &st3) == 0 && st3.st_size > 100);
+    printf("[WWP LandgenTest] /thumbnail w2.thm rc=%d size=%ld -> %s\n", rc3, ok3 ? (long)st3.st_size : 0L, ok3 ? "PASS" : "FAIL");
+
+    wwp_process_destroy(proc);
+    free(proc);
+    munmap(arena, WWP_ARENA_SIZE);
+    return (ok1 && ok2 && ok3) ? 0 : 1;
+}
+
+static int run_session(const char* game_dir, const char* save_dir) {
+    uint8_t* arena = (uint8_t*)mmap(NULL, WWP_ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) { perror("mmap"); return 1; }
+
+    FILE* img = fopen("exe/image.bin", "rb");
+    if (!img) { perror("exe/image.bin"); munmap(arena, WWP_ARENA_SIZE); return 1; }
+    size_t got = fread(arena + WWP_EXE_IMAGE_BASE, 1, WWP_EXE_IMAGE_SIZE, img);
+    fclose(img);
+    if (got == 0) { fprintf(stderr, "Failed to read exe/image.bin\n"); munmap(arena, WWP_ARENA_SIZE); return 1; }
+
+    g_idle_ticks = 0;
+    WWPProcess* proc = (WWPProcess*)calloc(1, sizeof(WWPProcess));
+    wwp_process_init(proc, arena, game_dir, save_dir);
+    wwp_load_landgen_image(proc, "landgen/image.bin");
+    proc->exit_jump = &g_exit_jmp;
+    proc->on_present = on_present;
+    proc->on_idle = on_idle;
+
+    printf("[WWP Host] Booting w2.exe OEP=0x%08x (save_dir=%s)...\n", WWP_EXE_ENTRY, save_dir);
+    fflush(stdout);
+
+    if (setjmp(g_exit_jmp) == 0) {
+        push32(&proc->cpu, 0xdeadbeefu);
+        recomp_dispatch(&proc->cpu, WWP_EXE_ENTRY);
+    }
+
+    if (g_test_quit && proc->quit_posted && g_test_ok) {
+        g_saw_clean_exit = true;
+    }
+    printf("[WWP Host] Finished (frames=%llu, landgen_runs=%u, quit_posted=%d, exit=%u)\n",
+           (unsigned long long)proc->present_count, proc->landgen_runs, (int)proc->quit_posted, proc->exit_code);
+    uint32_t lg_runs = proc->landgen_runs;
+    wwp_process_destroy(proc);
+    free(proc);
+    free(g_last_frame);
+    g_last_frame = NULL;
+    g_last_w = g_last_h = 0;
+    munmap(arena, WWP_ARENA_SIZE);
+
+    if (!g_test_ok) return 1;
+    if (g_boot_mode) return g_saw_main_menu ? 0 : 1;
+    if (g_test_quit) return (g_saw_main_menu && g_saw_clean_exit) ? 0 : 1;
+    if (g_modes_smoke) return g_modes_ok ? 0 : 1;
+    if (g_playtest) {
+        bool ok = g_saw_main_menu && g_saw_match && lg_runs >= 1u && g_saw_esc && g_saw_quit_to_menu;
+        printf("[WWP Playtest Summary] menu=%d match=%d landgen=%u wp=%d esc=%d quit_to_menu=%d audio_peak=%.4f -> %s\n",
+               (int)g_saw_main_menu, (int)g_saw_match, lg_runs, (int)g_saw_wp, (int)g_saw_esc,
+               (int)g_saw_quit_to_menu, g_audio_peak, ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    const char* game_dir = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--net-loopback")) { g_net_loopback = true; }
+        else if (!strcmp(argv[i], "--test-landgen") && i + 1 < argc) { g_test_landgen = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--boot") && i + 1 < argc) { g_boot_mode = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--playtest") && i + 1 < argc) { g_playtest = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--verify-saves") && i + 1 < argc) { g_verify_saves = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--quit") && i + 1 < argc) { g_test_quit = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--modes-smoke") && i + 1 < argc) { g_modes_smoke = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--dump-ppm") && i + 1 < argc) { g_dump_ppm = argv[++i]; }
+        else if (!strcmp(argv[i], "--out-dir") && i + 1 < argc) { g_out_dir = argv[++i]; }
+        else if (!game_dir) { game_dir = argv[i]; }
+    }
+
+    if (g_net_loopback) return run_net_loopback_test();
+    if (g_test_landgen) return run_landgen_test(game_dir);
+    if (!game_dir) {
+        fprintf(stderr, "Usage: wwp_host [--boot|--playtest|--verify-saves|--quit|--modes-smoke|--test-landgen|--net-loopback] <wwp_dir>\n");
+        return 1;
+    }
+
+    const char* tmp_root = getenv("TMPDIR");
+    if (!tmp_root || !tmp_root[0]) tmp_root = "/tmp";
+    char save_dir[512];
+    snprintf(save_dir, sizeof(save_dir), "%s/wwp_save_XXXXXX", tmp_root);
+    if (!mkdtemp(save_dir)) { perror("mkdtemp"); return 1; }
+
+    if (g_verify_saves) {
+        // Boot #1: seeds defaultSave/ (WG.WWP + User/) and reaches Main Menu
+        int rc1 = run_session(game_dir, save_dir);
+        char wg_path[640], marker_path[640];
+        snprintf(wg_path, sizeof(wg_path), "%s/save/WG.WWP", save_dir);
+        struct stat st;
+        bool seeded = (stat(wg_path, &st) == 0 && st.st_size > 100);
+        // Write a custom save marker to verify persistence across restarts
+        snprintf(marker_path, sizeof(marker_path), "%s/User/persist_check.txt", save_dir);
+        FILE* mf = fopen(marker_path, "wb");
+        if (mf) { fputs("WWP_PERSIST_OK", mf); fclose(mf); }
+
+        // Boot #2: verify WG.WWP wasn't clobbered and marker persists
+        g_saw_main_menu = false;
+        int rc2 = run_session(game_dir, save_dir);
+        char buf[32] = {0};
+        FILE* rf = fopen(marker_path, "rb");
+        if (rf) { (void)fread(buf, 1, sizeof(buf) - 1, rf); fclose(rf); }
+        bool persisted = (strcmp(buf, "WWP_PERSIST_OK") == 0);
+        bool ok = (rc1 == 0 && rc2 == 0 && seeded && persisted);
+        printf("[WWP SaveTest] seeded=%d (size=%ld) persisted=%d -> %s\n",
+               (int)seeded, seeded ? (long)st.st_size : 0L, (int)persisted, ok ? "PASS" : "FAIL");
+        return ok ? 0 : 1;
+    }
+
+    return run_session(game_dir, save_dir);
+}

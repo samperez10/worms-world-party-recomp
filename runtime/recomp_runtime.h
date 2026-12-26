@@ -49,6 +49,7 @@ typedef struct CpuContext {
     uint32_t esi;
     uint32_t edi;
     uint32_t eflags;
+    uint8_t  pf_val;    /* Lazy parity byte: PF = (__builtin_parity(pf_val) == 0) */
     uint32_t fs0;       /* Per-thread Win32 SEH chain head (fs:[0]) */
     uint32_t teb_self;  /* Guest VA of fake TIB (fs:[0x18]) */
     double   st[8];     /* x87 FPU stack */
@@ -267,29 +268,48 @@ static inline void reg_set16(uint32_t* r, uint16_t v) { *r = (*r & ~0xFFFFu) | (
 
 /* ---------- Flags ---------- */
 
-static inline uint32_t recomp_pf(uint8_t v) {
-    return __builtin_parity((unsigned)v) ? 0u : RECOMP_FLAG_PF;
+static inline bool cc_pf(const CpuContext* c) {
+    return __builtin_parity((unsigned)c->pf_val) == 0;
+}
+
+static inline uint32_t recomp_get_eflags(const CpuContext* ctx) {
+    return (ctx->eflags & ~RECOMP_FLAG_PF) | (cc_pf(ctx) ? RECOMP_FLAG_PF : 0u);
+}
+
+static inline void recomp_set_eflags(CpuContext* ctx, uint32_t v) {
+    ctx->eflags = v & ~RECOMP_FLAG_PF;
+    ctx->pf_val = (v & RECOMP_FLAG_PF) ? 0u : 1u;
+}
+
+static inline void recomp_sahf(CpuContext* ctx) {
+    uint32_t ah = (ctx->eax >> 8) & 0xD5u;
+    ctx->eflags = (ctx->eflags & ~0xD5u) | (ah & ~RECOMP_FLAG_PF);
+    ctx->pf_val = (ah & RECOMP_FLAG_PF) ? 0u : 1u;
+}
+
+static inline void recomp_lahf(CpuContext* ctx) {
+    reg_set8h(&ctx->eax, (uint8_t)((recomp_get_eflags(ctx) & 0xD5u) | 0x02u));
 }
 
 static inline void set_szp8(CpuContext* ctx, uint8_t r) {
-    ctx->eflags = (ctx->eflags & ~(RECOMP_FLAG_SF | RECOMP_FLAG_ZF | RECOMP_FLAG_PF))
+    ctx->eflags = (ctx->eflags & ~(RECOMP_FLAG_SF | RECOMP_FLAG_ZF))
                 | ((r & 0x80u) ? RECOMP_FLAG_SF : 0u)
-                | (r == 0u ? RECOMP_FLAG_ZF : 0u)
-                | recomp_pf(r);
+                | (r == 0u ? RECOMP_FLAG_ZF : 0u);
+    ctx->pf_val = r;
 }
 
 static inline void set_szp16(CpuContext* ctx, uint16_t r) {
-    ctx->eflags = (ctx->eflags & ~(RECOMP_FLAG_SF | RECOMP_FLAG_ZF | RECOMP_FLAG_PF))
+    ctx->eflags = (ctx->eflags & ~(RECOMP_FLAG_SF | RECOMP_FLAG_ZF))
                 | ((r & 0x8000u) ? RECOMP_FLAG_SF : 0u)
-                | (r == 0u ? RECOMP_FLAG_ZF : 0u)
-                | recomp_pf((uint8_t)r);
+                | (r == 0u ? RECOMP_FLAG_ZF : 0u);
+    ctx->pf_val = (uint8_t)r;
 }
 
 static inline void set_szp32(CpuContext* ctx, uint32_t r) {
-    ctx->eflags = (ctx->eflags & ~(RECOMP_FLAG_SF | RECOMP_FLAG_ZF | RECOMP_FLAG_PF))
+    ctx->eflags = (ctx->eflags & ~(RECOMP_FLAG_SF | RECOMP_FLAG_ZF))
                 | ((r & 0x80000000u) ? RECOMP_FLAG_SF : 0u)
-                | (r == 0u ? RECOMP_FLAG_ZF : 0u)
-                | recomp_pf((uint8_t)r);
+                | (r == 0u ? RECOMP_FLAG_ZF : 0u);
+    ctx->pf_val = (uint8_t)r;
 }
 
 static inline void set_cf_of(CpuContext* ctx, bool cf, bool of) {
@@ -299,7 +319,6 @@ static inline void set_cf_of(CpuContext* ctx, bool cf, bool of) {
 }
 
 static inline bool cc_cf(const CpuContext* c) { return (c->eflags & RECOMP_FLAG_CF) != 0; }
-static inline bool cc_pf(const CpuContext* c) { return (c->eflags & RECOMP_FLAG_PF) != 0; }
 static inline bool cc_zf(const CpuContext* c) { return (c->eflags & RECOMP_FLAG_ZF) != 0; }
 static inline bool cc_sf(const CpuContext* c) { return (c->eflags & RECOMP_FLAG_SF) != 0; }
 static inline bool cc_of(const CpuContext* c) { return (c->eflags & RECOMP_FLAG_OF) != 0; }
@@ -862,9 +881,33 @@ static inline void op_rep_stosb(CpuContext* ctx) {
     ctx->ecx = 0;
 }
 static inline void op_rep_stosw(CpuContext* ctx) {
+    uint32_t n = ctx->ecx; if (!n) return;
+    if (!(ctx->eflags & RECOMP_FLAG_DF)) {
+        uint16_t v = reg_get16(ctx->eax);
+        uint8_t* dst = ctx->mem + ctx->edi;
+        uint8_t lo = (uint8_t)(v & 0xFFu), hi = (uint8_t)(v >> 8);
+        if (lo == hi) {
+            memset(dst, lo, (size_t)n * 2u);
+        } else {
+            for (uint32_t i = 0; i < n; i++) memcpy(dst + (size_t)i * 2u, &v, 2u);
+        }
+        ctx->edi += n * 2u; ctx->ecx = 0; return;
+    }
     while (ctx->ecx) { op_stosw(ctx); ctx->ecx--; }
 }
 static inline void op_rep_stosd(CpuContext* ctx) {
+    uint32_t n = ctx->ecx; if (!n) return;
+    if (!(ctx->eflags & RECOMP_FLAG_DF)) {
+        uint32_t v = ctx->eax;
+        uint8_t* dst = ctx->mem + ctx->edi;
+        uint8_t b0 = (uint8_t)(v & 0xFFu);
+        if (v == (uint32_t)b0 * 0x01010101u) {
+            memset(dst, b0, (size_t)n * 4u);
+        } else {
+            for (uint32_t i = 0; i < n; i++) memcpy(dst + (size_t)i * 4u, &v, 4u);
+        }
+        ctx->edi += n * 4u; ctx->ecx = 0; return;
+    }
     while (ctx->ecx) { op_stosd(ctx); ctx->ecx--; }
 }
 static inline void op_lodsb(CpuContext* ctx) {
@@ -980,11 +1023,16 @@ static inline void fpu_cmp(CpuContext* ctx, double a, double b) {
 static inline void fpu_cmpi(CpuContext* ctx, double a, double b) {
     ctx->eflags &= ~(RECOMP_FLAG_ZF | RECOMP_FLAG_PF | RECOMP_FLAG_CF | RECOMP_FLAG_OF | RECOMP_FLAG_SF | 0x10u);
     if (isnan(a) || isnan(b)) {
-        ctx->eflags |= (RECOMP_FLAG_ZF | RECOMP_FLAG_PF | RECOMP_FLAG_CF);
+        ctx->eflags |= (RECOMP_FLAG_ZF | RECOMP_FLAG_CF);
+        ctx->pf_val = 0u; /* PF = 1 */
     } else if (a < b) {
         ctx->eflags |= RECOMP_FLAG_CF;
+        ctx->pf_val = 1u; /* PF = 0 */
     } else if (a == b) {
         ctx->eflags |= RECOMP_FLAG_ZF;
+        ctx->pf_val = 1u; /* PF = 0 */
+    } else {
+        ctx->pf_val = 1u; /* PF = 0 */
     }
 }
 

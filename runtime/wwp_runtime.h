@@ -39,7 +39,7 @@
 #define WWP_MAX_CLASSES       128
 #define WWP_MAX_WINDOWS       1024
 #define WWP_MAX_PROPS         32
-#define WWP_MAX_MSGS          512
+#define WWP_MAX_MSGS          2048
 #define WWP_MAX_TIMERS        64
 #define WWP_MAX_GDI_OBJS      4096
 #define WWP_MAX_DCS           256
@@ -263,6 +263,9 @@ typedef struct WWPProcess {
     uint64_t tls_used;
     uint64_t time_offset_ms;
     uint32_t boot_ms;
+    uint64_t boot_us;
+    uint64_t paused_us;
+    uint32_t sleep_hint_ms;
     bool quit_posted;
     uint32_t exit_code;
     jmp_buf* exit_jump;
@@ -291,6 +294,7 @@ typedef struct WWPProcess {
     // Window manager & UI
     WWPWndClass classes[WWP_MAX_CLASSES];
     WWPWindow windows[WWP_MAX_WINDOWS];
+    int max_win_slot;
     uint32_t next_hwnd;
     uint32_t main_hwnd;
     uint32_t active_hwnd;
@@ -331,6 +335,9 @@ typedef struct WWPProcess {
 
     // Callbacks provided by host test or Android JNI
     void (*on_present)(struct WWPProcess* p, const uint32_t* argb, uint32_t w, uint32_t h);
+    void (*on_present_ex)(struct WWPProcess* p, const uint32_t* argb,
+                          uint32_t src_w, uint32_t src_h, uint32_t disp_w, uint32_t disp_h,
+                          float fade_amount, float fade_r, float fade_g, float fade_b);
     void (*on_idle)(struct WWPProcess* p);
     void (*on_ime_request)(struct WWPProcess* p, bool show, const char* text);
     bool ime_visible;
@@ -365,6 +372,7 @@ static inline void wwp_ret(CpuContext* cpu, unsigned stdcall_args, uint32_t val)
 void wwp_process_init(WWPProcess* p, uint8_t* arena, const char* game_dir, const char* save_dir);
 void wwp_process_destroy(WWPProcess* p);
 uint32_t wwp_now_ms(WWPProcess* p);
+uint64_t wwp_now_us(WWPProcess* p);
 void wwp_set_resolution(WWPProcess* p, uint32_t w, uint32_t h);
 bool wwp_load_landgen_image(WWPProcess* p, const char* path);
 void wwp_set_landgen_image(WWPProcess* p, const uint8_t* data, uint32_t size);
@@ -444,6 +452,10 @@ void wwp_d3d9_destroy(WWPProcess* p);
 void wwp_gdiplus_destroy(WWPProcess* p);
 void wwp_audio_destroy(WWPProcess* p);
 void wwp_net_poll(WWPProcess* p);
+bool wwp_net_wait_us(WWPProcess* p, int wake_fd, uint32_t timeout_us);
+bool wwp_net_has_active_tcp(WWPProcess* p);
+int wwp_net_get_lan_rtt_ms(WWPProcess* p);
+uint32_t wwp_net_get_local_ipv4(void);
 void wwp_net_destroy(WWPProcess* p);
 void wwp_galaxy_destroy(WWPProcess* p);
 void wwp_leadtools_destroy(void);
@@ -453,6 +465,7 @@ void wwp_audio_mix_frames(WWPProcess* p, float* out_stereo, uint32_t frame_count
 bool wwp_ui_dispatch_builtin_wndproc(WWPProcess* p, uint32_t va);
 uint32_t wwp_call_wndproc(WWPProcess* p, uint32_t proc_va, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 bool wwp_post_msg(WWPProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
+bool wwp_post_msg_priority(WWPProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp);
 void wwp_present_framebuffer(WWPProcess* p);
 bool wwp_find_resource(WWPProcess* p, uint32_t type_id, const char* type_name,
                        uint32_t res_id, const char* res_name,

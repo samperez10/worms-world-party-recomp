@@ -8,6 +8,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static jmp_buf g_exit_jmp;
@@ -1329,10 +1330,11 @@ static int run_net_loopback_test(void) {
         WWPMsg m = proc->msgs[(proc->msg_head + i) % WWP_MAX_MSGS];
         if (m.msg == 0x47bu && m.wparam == aacc && (m.lparam & 0xffffu) == 0x20u) fd_close_cnt++;
     }
-    // Verify recv() re-arms FD_READ cleanly and whitespace-padded IPv4 parses in inet_addr
+    // Verify recv() immediately re-posts FD_READ via FIONREAD when unread bytes remain
+    // (and subsequent wwp_net_poll() does not flood duplicates)
+    proc->msg_head = proc->msg_tail = proc->msg_count = 0;
     push32(c, 0u); push32(c, 4u); push32(c, rx); push32(c, aacc); push32(c, 0xdead002du);
     wwp_net_call(proc, "WSOCK32.dll", "recv");
-    proc->msg_head = proc->msg_tail = proc->msg_count = 0;
     wwp_net_poll(proc);
     int fd_rearm_cnt = 0;
     for (uint32_t i = 0; i < proc->msg_count; i++) {
@@ -1340,6 +1342,26 @@ static int run_net_loopback_test(void) {
         if (m.msg == 0x47bu && m.wparam == aacc && (m.lparam & 0xffffu) == 0x01u) fd_rearm_cnt++;
     }
     bool async_edge_ok = (fd_read_cnt == 1) && (fd_close_cnt == 1) && (fd_rearm_cnt == 1);
+
+    // Verify active TCP detection, TCP_INFO RTT query, and sub-millisecond ppoll wakeup
+    bool lan_active_ok = wwp_net_has_active_tcp(proc);
+    int lan_rtt = wwp_net_get_lan_rtt_ms(proc);
+    struct timespec tw0, tw1;
+    clock_gettime(CLOCK_MONOTONIC, &tw0);
+    bool woke = wwp_net_wait_us(proc, -1, 50000u);
+    clock_gettime(CLOCK_MONOTONIC, &tw1);
+    double wake_ms = ((double)(tw1.tv_sec - tw0.tv_sec) * 1000.0) +
+                     ((double)(tw1.tv_nsec - tw0.tv_nsec) / 1000000.0);
+    bool wait_ok = woke && (wake_ms < 5.0);
+
+    // Verify GetUserNameA generates unique Worm* nickname instead of hardcoded "Player"
+    uint32_t un_buf = wwp_heap_alloc(proc, 32, true);
+    uint32_t un_len = wwp_heap_alloc(proc, 4, true);
+    mem_wr32(arena, un_len, 32u);
+    push32(c, un_len); push32(c, un_buf); push32(c, 0xdead002fu);
+    wwp_advapi32_call(proc, "GetUserNameA");
+    const char* uname = (const char*)(arena + un_buf);
+    bool uname_ok = (strncmp(uname, "Worm", 4) == 0) && (strcmp(uname, "Player") != 0);
 
     uint32_t ipstr = wwp_heap_alloc(proc, 32, true);
     strcpy((char*)(arena + ipstr), "  192.168.1.42 \r\n");
@@ -1374,10 +1396,13 @@ static int run_net_loopback_test(void) {
     wwp_net_call(proc, "WSOCK32.dll", "recvfrom");
     bool udp_ok = (strcmp((const char*)(arena + urx), "WWP_LAN_HELLO") == 0);
 
-    bool ok = tcp_ok && sh_ok && ip_ok && udp_ok && async_connect_ok && async_edge_ok && trim_ip_ok;
-    printf("[WWP NetTest] tcp=%d shutdown=%d iphlpapi=%d udp=%d nb_async=%d edge_rearm=%d(r=%d,c=%d,re=%d) trim_ip=%d -> %s\n",
+    bool ok = tcp_ok && sh_ok && ip_ok && udp_ok && async_connect_ok && async_edge_ok && trim_ip_ok &&
+              lan_active_ok && wait_ok && uname_ok;
+    printf("[WWP NetTest] tcp=%d shutdown=%d iphlpapi=%d udp=%d nb_async=%d edge_rearm=%d(r=%d,c=%d,re=%d) "
+           "trim_ip=%d lan_active=%d rtt=%dms wake=%.3fms nick='%s' -> %s\n",
            (int)tcp_ok, (int)sh_ok, (int)ip_ok, (int)udp_ok, (int)async_connect_ok,
-           (int)async_edge_ok, fd_read_cnt, fd_close_cnt, fd_rearm_cnt, (int)trim_ip_ok, ok ? "PASS" : "FAIL");
+           (int)async_edge_ok, fd_read_cnt, fd_close_cnt, fd_rearm_cnt, (int)trim_ip_ok,
+           (int)lan_active_ok, lan_rtt, wake_ms, uname, ok ? "PASS" : "FAIL");
     wwp_process_destroy(proc);
     free(proc);
     munmap(arena, WWP_ARENA_SIZE);

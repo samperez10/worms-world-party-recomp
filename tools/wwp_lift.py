@@ -34,9 +34,17 @@ WWP_ATEXIT_VA = 0x00797944
 # Runtime hooks intercepted by runtime/wwp_hooks.c (recomp_cheat_hook)
 WWP_HOOK_VAS: set[int] = {
     0x004310B0,  # Esc Pause Menu & Confirm Popup renderer (Hide Cursor)
+    0x00438A40,  # CGameNet::Tick (real-time LAN flush: clamp dial-up flush_countdown to 0)
     0x00446F30,  # Weapon Panel pointer cursor sprite draw (Hide Cursor)
     0x00454F10,  # Camera manager tick (capture active_cam_mgr)
     0x004582C0,  # Turn / Weapon Panel manager tick (capture active_turn_mgr)
+    0x004A3980,  # NetworkSession::Init (sanitize NULL Host peer_sockets[])
+    0x004A3C10,  # NetworkSession::ClosePeerSocket (NULL socket guard)
+    0x004A3CA0,  # NetworkSession::GetPeerQueueUsage (NULL socket guard)
+    0x004A3D20,  # NetworkSession::SendBlock (NULL socket guard)
+    0x004A4670,  # NetworkSession::HostTick (NULL Host peer_sockets[] guard)
+    0x004A4860,  # NetworkSession::Tick (Client peer_sockets[0] NULL guard)
+    0x004D7910,  # Guard [0x00a49dd4] callback slot if zero
     0x005D8E60,  # CPalette::Load (avoid uncaught CFileException on missing optional palettes)
 }
 

@@ -394,8 +394,13 @@ static uint32_t apply_rop(uint32_t rop, uint32_t dst_c, uint32_t src_c, uint32_t
 void wwp_present_framebuffer(WWPProcess* p) {
     p->present_count++;
     p->fb_dirty = false;
-    if (p->on_present && p->fb_rgba && p->fb_width && p->fb_height) {
-        p->on_present(p, p->fb_rgba, p->fb_width, p->fb_height);
+    if (p->fb_rgba && p->fb_width && p->fb_height) {
+        if (p->on_present_ex) {
+            p->on_present_ex(p, p->fb_rgba, p->fb_width, p->fb_height, p->fb_width, p->fb_height,
+                             0.0f, 0.0f, 0.0f, 0.0f);
+        } else if (p->on_present) {
+            p->on_present(p, p->fb_rgba, p->fb_width, p->fb_height);
+        }
     }
 }
 
@@ -643,11 +648,7 @@ bool wwp_gdi32_call(WWPProcess* p, const char* name) {
                                 int32_t sry = sbu ? (sbh - 1 - fy) : fy;
                                 uint32_t* drow = db + (size_t)dry * (size_t)dstr + (x0 + xs);
                                 const uint32_t* srow = sb + (size_t)sry * (size_t)sstr + (sx0 + xs);
-                                if (dscr) {
-                                    for (int32_t i = 0; i < cnt; i++) drow[i] = srow[i] | 0xff000000u;
-                                } else {
-                                    memcpy(drow, srow, (size_t)cnt * 4u);
-                                }
+                                memcpy(drow, srow, (size_t)cnt * 4u);
                             }
                             if (dscr) p->fb_dirty = true;
                         }
@@ -800,23 +801,45 @@ bool wwp_gdi32_call(WWPProcess* p, const char* name) {
                 int32_t xe = (x0 + dw > dbw) ? (dbw - x0) : dw;
                 int32_t ys = y0 < 0 ? -y0 : 0;
                 int32_t ye = (y0 + dh > dbh) ? (dbh - y0) : dh;
-                uint32_t sx_step = (uint32_t)(((uint64_t)(uint32_t)sw << 16) / (uint32_t)dw);
-                uint32_t sx_base = (uint32_t)xs * sx_step;
-                for (int32_t y = ys; y < ye; y++) {
-                    int32_t fy = sy + (int32_t)(((int64_t)y * sh) / dh) + soy;
-                    if (fy < 0 || fy >= sbh) continue;
-                    int32_t ty = y0 + y;
-                    int32_t dry = dbu ? (dbh - 1 - ty) : ty;
-                    int32_t sry = sbu ? (sbh - 1 - fy) : fy;
-                    uint32_t* drow = db + (size_t)dry * (size_t)dstr + x0;
-                    const uint32_t* srow = sb + (size_t)sry * (size_t)sstr;
-                    uint32_t sx_q = sx_base;
-                    for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
-                        int32_t fx = sx + (int32_t)(sx_q >> 16) + sox;
-                        if ((uint32_t)fx >= (uint32_t)sbw) continue;
-                        uint32_t sc = srow[fx];
-                        if ((sc & 0x00ffffffu) == key_rgb) continue;
-                        drow[x] = sc | 0xff000000u;
+                if (dw == sw && dh == sh) {
+                    int32_t sx0 = sx + sox, sy0 = sy + soy;
+                    if (sx0 + xs < 0) xs = -sx0;
+                    if (sx0 + xe > sbw) xe = sbw - sx0;
+                    if (sy0 + ys < 0) ys = -sy0;
+                    if (sy0 + ye > sbh) ye = sbh - sy0;
+                    int32_t cnt = xe - xs;
+                    if (cnt > 0 && ys < ye) {
+                        for (int32_t y = ys; y < ye; y++) {
+                            int32_t ty = y0 + y, fy = sy0 + y;
+                            int32_t dry = dbu ? (dbh - 1 - ty) : ty;
+                            int32_t sry = sbu ? (sbh - 1 - fy) : fy;
+                            uint32_t* drow = db + (size_t)dry * (size_t)dstr + (x0 + xs);
+                            const uint32_t* srow = sb + (size_t)sry * (size_t)sstr + (sx0 + xs);
+                            for (int32_t i = 0; i < cnt; i++) {
+                                uint32_t sc = srow[i];
+                                if ((sc & 0x00ffffffu) != key_rgb) drow[i] = sc | 0xff000000u;
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t sx_step = (uint32_t)(((uint64_t)(uint32_t)sw << 16) / (uint32_t)dw);
+                    uint32_t sx_base = (uint32_t)xs * sx_step;
+                    for (int32_t y = ys; y < ye; y++) {
+                        int32_t fy = sy + (int32_t)(((int64_t)y * sh) / dh) + soy;
+                        if (fy < 0 || fy >= sbh) continue;
+                        int32_t ty = y0 + y;
+                        int32_t dry = dbu ? (dbh - 1 - ty) : ty;
+                        int32_t sry = sbu ? (sbh - 1 - fy) : fy;
+                        uint32_t* drow = db + (size_t)dry * (size_t)dstr + x0;
+                        const uint32_t* srow = sb + (size_t)sry * (size_t)sstr;
+                        uint32_t sx_q = sx_base;
+                        for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
+                            int32_t fx = sx + (int32_t)(sx_q >> 16) + sox;
+                            if ((uint32_t)fx >= (uint32_t)sbw) continue;
+                            uint32_t sc = srow[fx];
+                            if ((sc & 0x00ffffffu) == key_rgb) continue;
+                            drow[x] = sc | 0xff000000u;
+                        }
                     }
                 }
                 if (dscr) p->fb_dirty = true;
@@ -855,33 +878,67 @@ bool wwp_gdi32_call(WWPProcess* p, const char* name) {
                 int32_t xe = (x0 + dw > dbw) ? (dbw - x0) : dw;
                 int32_t ys = y0 < 0 ? -y0 : 0;
                 int32_t ye = (y0 + dh > dbh) ? (dbh - y0) : dh;
-                uint32_t sx_step = (uint32_t)(((uint64_t)(uint32_t)sw << 16) / (uint32_t)dw);
-                uint32_t sx_base = (uint32_t)xs * sx_step;
-                for (int32_t y = ys; y < ye; y++) {
-                    int32_t fy = sy + (int32_t)(((int64_t)y * sh) / dh) + soy;
-                    if (fy < 0 || fy >= sbh) continue;
-                    int32_t ty = y0 + y;
-                    int32_t dry = dbu ? (dbh - 1 - ty) : ty;
-                    int32_t sry = sbu ? (sbh - 1 - fy) : fy;
-                    uint32_t* drow = db + (size_t)dry * (size_t)dstr + x0;
-                    const uint32_t* srow = sb + (size_t)sry * (size_t)sstr;
-                    uint32_t sx_q = sx_base;
-                    for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
-                        int32_t fx = sx + (int32_t)(sx_q >> 16) + sox;
-                        if ((uint32_t)fx >= (uint32_t)sbw) continue;
-                        uint32_t sc = srow[fx];
-                        uint32_t sa = use_src_a ? (((sc >> 24) * const_a + 127u) >> 8) : const_a;
-                        if (sa == 0u) continue;
-                        if (sa >= 255u) {
-                            drow[x] = sc | 0xff000000u;
-                        } else {
-                            uint32_t dp = drow[x];
-                            uint32_t a1 = sa + (sa >> 7);
-                            uint32_t ia1 = 256u - a1;
-                            uint32_t r = (((sc >> 16) & 0xffu) * a1 + ((dp >> 16) & 0xffu) * ia1) >> 8;
-                            uint32_t g = (((sc >> 8) & 0xffu) * a1 + ((dp >> 8) & 0xffu) * ia1) >> 8;
-                            uint32_t b = ((sc & 0xffu) * a1 + (dp & 0xffu) * ia1) >> 8;
-                            drow[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+                if (dw == sw && dh == sh) {
+                    int32_t sx0 = sx + sox, sy0 = sy + soy;
+                    if (sx0 + xs < 0) xs = -sx0;
+                    if (sx0 + xe > sbw) xe = sbw - sx0;
+                    if (sy0 + ys < 0) ys = -sy0;
+                    if (sy0 + ye > sbh) ye = sbh - sy0;
+                    int32_t cnt = xe - xs;
+                    if (cnt > 0 && ys < ye) {
+                        for (int32_t y = ys; y < ye; y++) {
+                            int32_t ty = y0 + y, fy = sy0 + y;
+                            int32_t dry = dbu ? (dbh - 1 - ty) : ty;
+                            int32_t sry = sbu ? (sbh - 1 - fy) : fy;
+                            uint32_t* drow = db + (size_t)dry * (size_t)dstr + (x0 + xs);
+                            const uint32_t* srow = sb + (size_t)sry * (size_t)sstr + (sx0 + xs);
+                            for (int32_t i = 0; i < cnt; i++) {
+                                uint32_t sc = srow[i];
+                                uint32_t sa = use_src_a ? (((sc >> 24) * const_a + 127u) >> 8) : const_a;
+                                if (sa == 0u) continue;
+                                if (sa >= 255u) {
+                                    drow[i] = sc | 0xff000000u;
+                                } else {
+                                    uint32_t dp = drow[i];
+                                    uint32_t a1 = sa + (sa >> 7);
+                                    uint32_t ia1 = 256u - a1;
+                                    uint32_t r = (((sc >> 16) & 0xffu) * a1 + ((dp >> 16) & 0xffu) * ia1) >> 8;
+                                    uint32_t g = (((sc >> 8) & 0xffu) * a1 + ((dp >> 8) & 0xffu) * ia1) >> 8;
+                                    uint32_t b = ((sc & 0xffu) * a1 + (dp & 0xffu) * ia1) >> 8;
+                                    drow[i] = 0xff000000u | (r << 16) | (g << 8) | b;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    uint32_t sx_step = (uint32_t)(((uint64_t)(uint32_t)sw << 16) / (uint32_t)dw);
+                    uint32_t sx_base = (uint32_t)xs * sx_step;
+                    for (int32_t y = ys; y < ye; y++) {
+                        int32_t fy = sy + (int32_t)(((int64_t)y * sh) / dh) + soy;
+                        if (fy < 0 || fy >= sbh) continue;
+                        int32_t ty = y0 + y;
+                        int32_t dry = dbu ? (dbh - 1 - ty) : ty;
+                        int32_t sry = sbu ? (sbh - 1 - fy) : fy;
+                        uint32_t* drow = db + (size_t)dry * (size_t)dstr + x0;
+                        const uint32_t* srow = sb + (size_t)sry * (size_t)sstr;
+                        uint32_t sx_q = sx_base;
+                        for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
+                            int32_t fx = sx + (int32_t)(sx_q >> 16) + sox;
+                            if ((uint32_t)fx >= (uint32_t)sbw) continue;
+                            uint32_t sc = srow[fx];
+                            uint32_t sa = use_src_a ? (((sc >> 24) * const_a + 127u) >> 8) : const_a;
+                            if (sa == 0u) continue;
+                            if (sa >= 255u) {
+                                drow[x] = sc | 0xff000000u;
+                            } else {
+                                uint32_t dp = drow[x];
+                                uint32_t a1 = sa + (sa >> 7);
+                                uint32_t ia1 = 256u - a1;
+                                uint32_t r = (((sc >> 16) & 0xffu) * a1 + ((dp >> 16) & 0xffu) * ia1) >> 8;
+                                uint32_t g = (((sc >> 8) & 0xffu) * a1 + ((dp >> 8) & 0xffu) * ia1) >> 8;
+                                uint32_t b = ((sc & 0xffu) * a1 + (dp & 0xffu) * ia1) >> 8;
+                                drow[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+                            }
                         }
                     }
                 }

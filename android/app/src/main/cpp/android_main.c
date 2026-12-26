@@ -18,7 +18,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -59,7 +61,7 @@ typedef struct {
     int32_t pending_res_h;
 
     char save_dir[512];
-    char last_error[256];
+    char last_error[384];
     jobject asset_mgr_global;
     AAssetManager* asset_mgr;
     JavaVM* jvm;
@@ -69,6 +71,8 @@ typedef struct {
     bool last_notified_mm;
     int64_t last_present_ns;
     uint32_t idle_spins;
+    int wake_fd;
+    volatile bool lan_active;
 
     uint8_t* arena;
     WWPProcess proc;
@@ -90,6 +94,8 @@ typedef struct {
     size_t fb_front_cap;
     size_t fb_upload_cap;
     uint32_t fb_w, fb_h;
+    uint32_t tex_src_w, tex_src_h;
+    float fade_amount, fade_r, fade_g, fade_b;
     uint64_t fb_seq;
     uint64_t gl_uploaded_seq;
     bool render_dirty;
@@ -134,16 +140,41 @@ static void signal_render(WWPAndroidSession* s, bool mark_dirty) {
     pthread_mutex_unlock(&s->fb_lock);
 }
 
+static void wake_game_thread(WWPAndroidSession* s) {
+    if (s && s->wake_fd >= 0) {
+        uint64_t one = 1ull;
+        (void)write(s->wake_fd, &one, sizeof(one));
+    }
+}
+
+static void drain_wake_fd(WWPAndroidSession* s) {
+    if (s && s->wake_fd >= 0) {
+        uint64_t val = 0ull;
+        while (read(s->wake_fd, &val, sizeof(val)) > 0) {}
+    }
+}
+
 void recomp_unimplemented(CpuContext* ctx, uint32_t va, const char* message) {
-    uint32_t ret = mem_rd32(ctx->mem, ctx->esp);
-    LOGE("UNIMPLEMENTED mod=%u va=0x%08x esp=0x%08x ret=0x%08x: %s",
-         ctx->module_id, va, ctx->esp, ret, message ? message : "(null)");
+    uint32_t ret = (ctx->esp >= 0x00010000u && ctx->esp <= WWP_ARENA_SIZE - 4u)
+                   ? mem_rd32(ctx->mem, ctx->esp) : 0u;
+    uint32_t bt[3] = {0u, 0u, 0u};
+    uint32_t bp = ctx->ebp;
+    for (int i = 0; i < 3; i++) {
+        if (bp < 0x00010000u || bp > WWP_ARENA_SIZE - 8u || (bp & 3u) != 0u) break;
+        bt[i] = mem_rd32(ctx->mem, bp + 4u);
+        uint32_t next_bp = mem_rd32(ctx->mem, bp);
+        if (next_bp <= bp) break;
+        bp = next_bp;
+    }
+    LOGE("UNIMPLEMENTED mod=%u va=0x%08x esp=0x%08x ret=0x%08x bt=0x%08x,0x%08x,0x%08x: %s",
+         ctx->module_id, va, ctx->esp, ret, bt[0], bt[1], bt[2], message ? message : "(null)");
     if (ctx->module_id == 0u) {
         WWPProcess* p = (WWPProcess*)ctx;
         WWPAndroidSession* s = (WWPAndroidSession*)p->host_userdata;
         if (s) {
             snprintf(s->last_error, sizeof(s->last_error),
-                     "Unimplemented at 0x%08x: %s", va, message ? message : "unknown");
+                     "Unimplemented at 0x%08x (ret=0x%08x bt=0x%08x,0x%08x,0x%08x): %s",
+                     va, ret, bt[0], bt[1], bt[2], message ? message : "unknown");
             s->quit_requested = true;
             signal_render(s, true);
             longjmp(s->exit_jb, 1);
@@ -174,6 +205,7 @@ static void push_event(WWPAndroidSession* s, WWPInputEvent ev) {
         s->ev_count++;
     }
     pthread_mutex_unlock(&s->ev_lock);
+    wake_game_thread(s);
 }
 
 static uint32_t drain_events(WWPAndroidSession* s) {
@@ -292,11 +324,20 @@ static bool detect_main_menu_logo(WWPProcess* p, bool in_match,
     return true;
 }
 
-static void on_game_present(WWPProcess* p, const uint32_t* rgba, uint32_t w, uint32_t h) {
+static void on_game_present_ex(WWPProcess* p, const uint32_t* rgba,
+                               uint32_t src_w, uint32_t src_h, uint32_t disp_w, uint32_t disp_h,
+                               float fade_amount, float fade_r, float fade_g, float fade_b) {
     WWPAndroidSession* s = (WWPAndroidSession*)p->host_userdata;
-    if (!s || !rgba || w == 0 || h == 0) return;
+    if (!s || !rgba || src_w == 0 || src_h == 0) return;
 
-    size_t bytes = (size_t)w * (size_t)h * sizeof(uint32_t);
+    s->last_present_ns = now_monotonic_ns();
+    s->presented_since_idle = true;
+    s->idle_spins = 0;
+
+    // Skip framebuffer memcpy & GL upload while minimized (background LAN keep-alive)
+    if (s->paused) return;
+
+    size_t bytes = (size_t)src_w * (size_t)src_h * sizeof(uint32_t);
     if (bytes > s->fb_back_cap) {
         free(s->fb_back);
         s->fb_back = (uint32_t*)malloc(bytes);
@@ -305,7 +346,7 @@ static void on_game_present(WWPProcess* p, const uint32_t* rgba, uint32_t w, uin
     if (!s->fb_back) return;
     memcpy(s->fb_back, rgba, bytes);
 
-    bool in_match_now = detect_in_match(s, p, rgba, w, h);
+    bool in_match_now = detect_in_match(s, p, rgba, src_w, src_h);
     int32_t lx = 0, ly = 0, lw = 0, lh = 0;
     bool on_mm = detect_main_menu_logo(p, in_match_now, &lx, &ly, &lw, &lh);
     WWPWeaponPanelInfo wpi;
@@ -323,8 +364,14 @@ static void on_game_present(WWPProcess* p, const uint32_t* rgba, uint32_t w, uin
     s->fb_front_cap = s->fb_back_cap;
     s->fb_back = tmp;
     s->fb_back_cap = tmp_cap;
-    s->fb_w = w;
-    s->fb_h = h;
+    s->fb_w = disp_w ? disp_w : src_w;
+    s->fb_h = disp_h ? disp_h : src_h;
+    s->tex_src_w = src_w;
+    s->tex_src_h = src_h;
+    s->fade_amount = fade_amount;
+    s->fade_r = fade_r;
+    s->fade_g = fade_g;
+    s->fade_b = fade_b;
     s->fb_seq++;
     s->render_dirty = true;
     s->in_match = in_match_now;
@@ -364,10 +411,10 @@ static void on_game_present(WWPProcess* p, const uint32_t* rgba, uint32_t w, uin
             }
         }
     }
+}
 
-    s->last_present_ns = now_monotonic_ns();
-    s->presented_since_idle = true;
-    s->idle_spins = 0;
+static void on_game_present(WWPProcess* p, const uint32_t* rgba, uint32_t w, uint32_t h) {
+    on_game_present_ex(p, rgba, w, h, w, h, 0.0f, 0.0f, 0.0f, 0.0f);
 }
 
 static void on_game_ime(WWPProcess* p, bool show, const char* text) {
@@ -384,39 +431,67 @@ static void on_game_idle(WWPProcess* p) {
     if (!s) return;
     p->audio_muted = s->muted;
     p->hide_cursor = s->hide_cursor;
+    bool lan_active = wwp_net_has_active_tcp(p);
+    s->lan_active = lan_active;
     p->audio_paused = s->paused;
     uint32_t handled = drain_events(s);
     if (s->quit_requested) {
         p->quit_posted = true;
         longjmp(s->exit_jb, 1);
     }
-    while (s->paused && !s->quit_requested) {
+
+    if (s->paused && !s->quit_requested) {
         p->audio_paused = true;
-        usleep(20000);
-        drain_events(s);
+        if (lan_active) {
+            // Active Wi-Fi LAN session minimized: keep w2.exe's message loop and TCP
+            // keepalives/lockstep running smoothly (audio muted, GL copy skipped).
+            wwp_net_wait_us(p, s->wake_fd, 4000u);
+            drain_wake_fd(s);
+            drain_events(s);
+            return;
+        }
+        int64_t t0 = now_monotonic_ns();
+        while (s->paused && !s->quit_requested) {
+            wwp_net_wait_us(p, s->wake_fd, 50000u);
+            drain_wake_fd(s);
+            drain_events(s);
+            if (wwp_net_has_active_tcp(p)) break;
+        }
+        int64_t t1 = now_monotonic_ns();
+        if (t1 > t0) p->paused_us += (uint64_t)((t1 - t0) / 1000LL);
     }
-    p->audio_paused = false;
+    p->audio_paused = s->paused;
 
     if (handled == 0) {
-        if (s->presented_since_idle) {
+        uint32_t max_wait = lan_active ? 1500u : 6000u;
+        uint32_t wait_us = 0u;
+        if (p->sleep_hint_ms > 0u) {
+            uint32_t hint_us = p->sleep_hint_ms * 1000u;
+            wait_us = hint_us < max_wait ? hint_us : max_wait;
+        } else if (s->presented_since_idle) {
             s->presented_since_idle = false;
             s->idle_spins = 0;
-            // Presentation-paced 60 FPS frame deadline: avoid stacking fixed sleeps while
-            // keeping moving clouds and gameplay running at a silky-smooth 60 Hz!
+            // Presentation-paced 60 FPS frame deadline woken instantly by ppoll(sockets + eventfd)
             int64_t elapsed_us = (now_monotonic_ns() - s->last_present_ns) / 1000LL;
             int64_t budget_us = s->in_match ? 12000LL : 14500LL;
             if (elapsed_us < budget_us) {
-                int64_t sleep_us = budget_us - elapsed_us;
-                if (sleep_us > 6000LL) sleep_us = 6000LL;
-                if (sleep_us >= 250LL) usleep((useconds_t)sleep_us);
+                int64_t rem = budget_us - elapsed_us;
+                if (rem > (int64_t)max_wait) rem = (int64_t)max_wait;
+                if (rem >= 200LL) wait_us = (uint32_t)rem;
             }
         } else {
             // Never stall while dialogs / frontend pages are loading (zero X Quit / navigation lag!)
             s->idle_spins++;
             if (s->idle_spins > 64u) {
-                usleep(s->in_match ? 1000u : 2000u);
+                wait_us = lan_active ? 1000u : (s->in_match ? 1000u : 2000u);
             } else if (s->idle_spins > 16u) {
-                usleep(400u);
+                wait_us = 400u;
+            }
+        }
+        if (wait_us > 0u) {
+            if (wwp_net_wait_us(p, s->wake_fd, wait_us)) {
+                drain_wake_fd(s);
+                drain_events(s);
             }
         }
     } else {
@@ -440,6 +515,7 @@ static bool load_asset_into(AAssetManager* mgr, const char* path, uint8_t* dst, 
 
 static void* game_thread_fn(void* arg) {
     WWPAndroidSession* s = (WWPAndroidSession*)arg;
+    (void)setpriority(PRIO_PROCESS, 0, -4);
     LOGI("Game thread starting (save_dir=%s)", s->save_dir);
     bool attached_jni = false;
     if (s->jvm && (*s->jvm)->AttachCurrentThread(s->jvm, &s->game_env, NULL) == JNI_OK) {
@@ -487,6 +563,7 @@ static void* game_thread_fn(void* arg) {
     s->proc.hide_cursor = s->hide_cursor;
     s->proc.host_userdata = s;
     s->proc.on_present = on_game_present;
+    s->proc.on_present_ex = on_game_present_ex;
     s->proc.on_idle = on_game_idle;
     s->proc.on_ime_request = on_game_ime;
     s->proc.exit_jump = &s->exit_jb;
@@ -523,10 +600,13 @@ static const char* kVertSrc =
 static const char* kFragSrc =
     "precision mediump float;\n"
     "uniform sampler2D u_tex;\n"
+    "uniform float u_fade_amount;\n"
+    "uniform vec3 u_fade_color;\n"
     "varying vec2 v_uv;\n"
     "void main() {\n"
     "  vec4 c = texture2D(u_tex, v_uv);\n"
-    "  gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n"
+    "  vec3 rgb = mix(vec3(c.b, c.g, c.r), u_fade_color, u_fade_amount);\n"
+    "  gl_FragColor = vec4(rgb, 1.0);\n"
     "}\n";
 
 // Edge-directed pixel-art upscaler (Scale2x/EPX-style diagonal smoothing + razor-sharp grid & fonts)
@@ -600,6 +680,7 @@ static void* render_thread_fn(void* arg) {
     EGLSurface surf = EGL_NO_SURFACE;
     EGLConfig cfg = NULL;
     GLuint prog = 0, wp_prog = 0, solid_prog = 0, tex = 0;
+    GLint loc_fade_amount = -1, loc_fade_color = -1;
     GLint loc_wp_tex_size = -1, loc_wp_scale = -1, loc_wp_bounds = -1, loc_solid_color = -1;
     uint32_t tex_w = 0, tex_h = 0;
 
@@ -656,6 +737,8 @@ static void* render_thread_fn(void* arg) {
                     glBindAttribLocation(prog, 1, "a_uv");
                     glLinkProgram(prog);
                     glDeleteShader(fs);
+                    loc_fade_amount = glGetUniformLocation(prog, "u_fade_amount");
+                    loc_fade_color = glGetUniformLocation(prog, "u_fade_color");
 
                     GLuint sfs = compile_shader(GL_FRAGMENT_SHADER, kSharpFragSrc);
                     wp_prog = glCreateProgram();
@@ -719,6 +802,10 @@ static void* render_thread_fn(void* arg) {
         }
 
         uint32_t fw = s->fb_w, fh = s->fb_h;
+        uint32_t tw = s->tex_src_w ? s->tex_src_w : fw;
+        uint32_t th = s->tex_src_h ? s->tex_src_h : fh;
+        float fade_amt = s->fade_amount;
+        float fade_r = s->fade_r, fade_g = s->fade_g, fade_b = s->fade_b;
         bool wp_open = s->wp_open;
         int32_t wp_slide_t = s->wp_slide_t;
         int32_t wp_sx = s->wp_src_x, wp_sy = s->wp_src_y;
@@ -741,13 +828,13 @@ static void* render_thread_fn(void* arg) {
 
         if (upload_buf) {
             glBindTexture(GL_TEXTURE_2D, tex);
-            if (tex_w != fw || tex_h != fh) {
-                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)fw, (GLsizei)fh, 0,
+            if (tex_w != tw || tex_h != th) {
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)tw, (GLsizei)th, 0,
                              GL_RGBA, GL_UNSIGNED_BYTE, upload_buf);
-                tex_w = fw;
-                tex_h = fh;
+                tex_w = tw;
+                tex_h = th;
             } else {
-                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)fw, (GLsizei)fh,
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)tw, (GLsizei)th,
                                 GL_RGBA, GL_UNSIGNED_BYTE, upload_buf);
             }
         }
@@ -792,6 +879,8 @@ static void* render_thread_fn(void* arg) {
         static const GLfloat kPos[] = { -1.f, -1.f,  1.f, -1.f,  -1.f, 1.f,  1.f, 1.f };
         static const GLfloat kUv[]  = {  0.f,  1.f,  1.f,  1.f,   0.f, 0.f,  1.f, 0.f };
         glUseProgram(prog);
+        if (loc_fade_amount >= 0) glUniform1f(loc_fade_amount, fade_amt);
+        if (loc_fade_color >= 0) glUniform3f(loc_fade_color, fade_r, fade_g, fade_b);
         glActiveTexture(GL_TEXTURE0);
         glBindTexture(GL_TEXTURE_2D, tex);
         glEnableVertexAttribArray(0);
@@ -891,13 +980,13 @@ static void* render_thread_fn(void* arg) {
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 glUseProgram(wp_prog);
-                glUniform2f(loc_wp_tex_size, (float)fw, (float)fh);
+                glUniform2f(loc_wp_tex_size, (float)tw, (float)th);
                 glUniform2f(loc_wp_scale, scale, scale);
                 glUniform4f(loc_wp_bounds,
-                            ((float)vsx + 0.5f) / (float)fw,
-                            ((float)vsy + 0.5f) / (float)fh,
-                            ((float)(vsx + vsw) - 0.5f) / (float)fw,
-                            ((float)(vsy + vsh) - 0.5f) / (float)fh);
+                            ((float)vsx * ((float)tw / (float)fw) + 0.5f) / (float)tw,
+                            ((float)vsy * ((float)th / (float)fh) + 0.5f) / (float)th,
+                            ((float)(vsx + vsw) * ((float)tw / (float)fw) - 0.5f) / (float)tw,
+                            ((float)(vsy + vsh) * ((float)th / (float)fh) - 0.5f) / (float)th);
                 glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, kPos);
                 glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, wpUv);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
@@ -958,6 +1047,10 @@ static void destroy_session_locked(JNIEnv* env) {
         (*env)->DeleteGlobalRef(env, s->activity_global);
         s->activity_global = NULL;
     }
+    if (s->wake_fd >= 0) {
+        close(s->wake_fd);
+        s->wake_fd = -1;
+    }
     free(s->fb_back);
     free(s->fb_front);
     free(s->fb_upload);
@@ -1006,6 +1099,7 @@ Java_com_wormsworldparty_recomp_MainActivity_nativeStartGame(
     }
 
     WWPAndroidSession* s = (WWPAndroidSession*)calloc(1, sizeof(WWPAndroidSession));
+    s->wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     pthread_mutex_init(&s->ev_lock, NULL);
     pthread_mutex_init(&s->fb_lock, NULL);
     pthread_mutex_init(&s->surf_lock, NULL);
@@ -1105,7 +1199,26 @@ Java_com_wormsworldparty_recomp_MainActivity_nativeSetPaused(
     WWPAndroidSession* s = (WWPAndroidSession*)(intptr_t)sid;
     if (!s) return;
     s->paused = (paused != JNI_FALSE);
+    wake_game_thread(s);
     if (!s->paused) signal_render(s, true);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_wormsworldparty_recomp_MainActivity_nativeIsLanActive(
+    JNIEnv* env, jobject thiz, jlong sid) {
+    (void)env; (void)thiz;
+    WWPAndroidSession* s = (WWPAndroidSession*)(intptr_t)sid;
+    if (!s || !s->running || s->quit_requested) return JNI_FALSE;
+    return (s->lan_active || wwp_net_has_active_tcp(&s->proc)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_wormsworldparty_recomp_MainActivity_nativeGetLanRttMs(
+    JNIEnv* env, jobject thiz, jlong sid) {
+    (void)env; (void)thiz;
+    WWPAndroidSession* s = (WWPAndroidSession*)(intptr_t)sid;
+    if (!s || !s->running || s->quit_requested) return -1;
+    return (jint)wwp_net_get_lan_rtt_ms(&s->proc);
 }
 
 JNIEXPORT void JNICALL

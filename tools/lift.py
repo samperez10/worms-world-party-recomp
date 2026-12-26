@@ -807,9 +807,9 @@ class Lifter:
 
         # Flags & misc scalar
         if m == "sahf":
-            return "ctx->eflags = (ctx->eflags & ~0xD5u) | (((ctx->eax >> 8) & 0xD5u));"
+            return "recomp_sahf(ctx);"
         if m == "lahf":
-            return "reg_set8h(&ctx->eax, (uint8_t)((ctx->eflags & 0xD5u) | 0x02u));"
+            return "recomp_lahf(ctx);"
         if m == "clc":
             return "ctx->eflags &= ~RECOMP_FLAG_CF;"
         if m == "stc":
@@ -967,13 +967,13 @@ class Lifter:
                 return f"push32(ctx, ctx->ebp); ctx->ebp = ctx->esp; ctx->esp -= 0x{frame_sz:x}u;"
             return f'recomp_unimplemented(ctx, 0x{va:08x}u, "enter nested"); return;'
         if m == "pushfd":
-            return "push32(ctx, ctx->eflags);"
+            return "push32(ctx, recomp_get_eflags(ctx));"
         if m == "popfd":
-            return "ctx->eflags = pop32(ctx);"
+            return "recomp_set_eflags(ctx, pop32(ctx));"
         if m == "pushf":
-            return "push16(ctx, (uint16_t)(ctx->eflags & 0xffffu));"
+            return "push16(ctx, (uint16_t)(recomp_get_eflags(ctx) & 0xffffu));"
         if m == "popf":
-            return "ctx->eflags = (ctx->eflags & ~0xffffu) | (uint32_t)pop16(ctx);"
+            return "recomp_set_eflags(ctx, (recomp_get_eflags(ctx) & ~0xffffu) | (uint32_t)pop16(ctx));"
 
         # ALU binary ops
         if m in ("add", "adc", "sub", "sbb"):
@@ -1653,12 +1653,24 @@ def lift_module(
         disp_lines += [
             "};",
             "",
+            "static DispatchEntry s_dcache[16384];",
+            "",
             f"void {prefix}_{module}_dispatch(CpuContext* ctx, uint32_t va) {{",
+            "    uint32_t slot = ((va >> 2) ^ (va >> 16)) & 16383u;",
+            "    if (__builtin_expect(va != 0u && s_dcache[slot].va == va, 1)) {",
+            "        s_dcache[slot].fn(ctx);",
+            "        return;",
+            "    }",
             f"    uint32_t lo = 0, hi = {len(all_entries)}u;",
             "    while (lo < hi) {",
             "        uint32_t mid = lo + ((hi - lo) >> 1);",
             "        uint32_t mva = k_dispatch[mid].va;",
-            "        if (mva == va) { k_dispatch[mid].fn(ctx); return; }",
+            "        if (mva == va) {",
+            "            s_dcache[slot].va = va;",
+            "            s_dcache[slot].fn = k_dispatch[mid].fn;",
+            "            k_dispatch[mid].fn(ctx);",
+            "            return;",
+            "        }",
             "        if (mva < va) lo = mid + 1u;",
             "        else hi = mid;",
             "    }",

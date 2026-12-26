@@ -23,7 +23,9 @@ void wwp_ui_get_window_origin(WWPProcess* p, uint32_t hwnd, int32_t* out_x, int3
 
 static WWPWindow* find_win(WWPProcess* p, uint32_t hwnd) {
     if (!hwnd) return NULL;
-    for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+    int lim = p->max_win_slot;
+    if (lim > WWP_MAX_WINDOWS) lim = WWP_MAX_WINDOWS;
+    for (int i = 0; i < lim; i++) {
         if (p->windows[i].used && p->windows[i].hwnd == hwnd) return &p->windows[i];
     }
     return NULL;
@@ -605,16 +607,16 @@ static void purge_stale_mouse_msgs(WWPProcess* p) {
         if (p->windows[i].used) p->windows[i].btn_pressed = false;
     }
     if (p->msg_count == 0) return;
-    WWPMsg kept[WWP_MAX_MSGS];
     uint32_t k = 0;
     for (uint32_t i = 0; i < p->msg_count; i++) {
         WWPMsg m = p->msgs[(p->msg_head + i) % WWP_MAX_MSGS];
         bool is_mouse = (m.msg >= 0x0200u && m.msg <= 0x020au);
-        if (!is_mouse) kept[k++] = m;
+        if (!is_mouse) {
+            p->msgs[(p->msg_head + k) % WWP_MAX_MSGS] = m;
+            k++;
+        }
     }
-    for (uint32_t i = 0; i < k; i++) p->msgs[i] = kept[i];
-    p->msg_head = 0;
-    p->msg_tail = k % WWP_MAX_MSGS;
+    p->msg_tail = (p->msg_head + k) % WWP_MAX_MSGS;
     p->msg_count = k;
 }
 
@@ -644,14 +646,29 @@ void wwp_inject_mouse_button(WWPProcess* p, int button, bool down, int32_t x, in
     // SetCapture while no mouse button was held, send it an out-of-bounds hover-leave move
     // and release capture so the very first tap reaches the newly tapped button!
     if (down && (prev_buttons & 3u) == 0u && p->capture_hwnd && !wwp_find_worms2_hwnd(p)) {
-        WWPWindow* cw = find_win(p, p->capture_hwnd);
+        uint32_t cap = p->capture_hwnd;
+        WWPWindow* cw = find_win(p, cap);
         if (cw) {
             int32_t cox = 0, coy = 0;
-            wwp_ui_get_window_origin(p, cw->hwnd, &cox, &coy);
+            wwp_ui_get_window_origin(p, cap, &cox, &coy);
             if (x < cox || x >= cox + cw->w || y < coy || y >= coy + cw->h) {
+                // Drop queued WM_MOUSEMOVE for the old capture owner so it cannot re-acquire
+                // hover-capture after release, then synchronously send the hover-leave move
+                // while GetCapture() == cap so its own !PtInRect -> ReleaseCapture() runs cleanly.
+                if (p->msg_count > 0u) {
+                    uint32_t k = 0u;
+                    for (uint32_t i = 0u; i < p->msg_count; i++) {
+                        WWPMsg m = p->msgs[(p->msg_head + i) % WWP_MAX_MSGS];
+                        if (m.hwnd == cap && m.msg == 0x0200u) continue;
+                        p->msgs[(p->msg_head + k) % WWP_MAX_MSGS] = m;
+                        k++;
+                    }
+                    p->msg_tail = (p->msg_head + k) % WWP_MAX_MSGS;
+                    p->msg_count = k;
+                }
                 uint32_t clp = ((uint32_t)((y - coy) & 0xffff) << 16) | (uint32_t)((x - cox) & 0xffff);
-                wwp_post_msg(p, cw->hwnd, 0x0200u, 0u, clp);
-                p->capture_hwnd = 0u;
+                wwp_call_wndproc(p, cw->wndproc, cap, 0x0200u, 0u, clp);
+                if (p->capture_hwnd == cap) p->capture_hwnd = 0u;
                 p->builtin_drag_capture_hwnd = 0u;
             }
         } else {
@@ -849,7 +866,9 @@ static bool tree_needs_paint(WWPProcess* p, uint32_t hwnd) {
     WWPWindow* w = find_win(p, hwnd);
     if (!w || !w->visible) return false;
     if (w->needs_paint) return true;
-    for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+    int lim = p->max_win_slot;
+    if (lim > WWP_MAX_WINDOWS) lim = WWP_MAX_WINDOWS;
+    for (int i = 0; i < lim; i++) {
         if (p->windows[i].used && p->windows[i].parent == hwnd && tree_needs_paint(p, p->windows[i].hwnd)) return true;
     }
     return false;
@@ -897,22 +916,65 @@ static void tick_timers_and_paint(WWPProcess* p) {
             }
         }
     }
-    bool painted = false;
-    for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
-        WWPWindow* w = &p->windows[i];
-        if (w->used && w->visible && !w->parent && tree_needs_paint(p, w->hwnd)) {
-            paint_window_tree(p, w->hwnd);
-            painted = true;
+    if (!wwp_is_in_match(p)) {
+        bool painted = false;
+        int lim = p->max_win_slot;
+        if (lim > WWP_MAX_WINDOWS) lim = WWP_MAX_WINDOWS;
+        for (int i = 0; i < lim; i++) {
+            WWPWindow* w = &p->windows[i];
+            if (w->used && w->visible && !w->parent && tree_needs_paint(p, w->hwnd)) {
+                paint_window_tree(p, w->hwnd);
+                painted = true;
+            }
         }
-    }
-    if ((painted || p->fb_dirty) && !p->in_game_d3d9) {
-        wwp_present_framebuffer(p);
+        if ((painted || p->fb_dirty) && !p->in_game_d3d9) {
+            wwp_present_framebuffer(p);
+        }
     }
 }
 
 bool wwp_post_msg(WWPProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    // Coalesce consecutive WM_MOUSEMOVE events for the same window to avoid queue bloat
+    if (msg == 0x0200u && p->msg_count > 0u) {
+        uint32_t last = (p->msg_tail + WWP_MAX_MSGS - 1u) % WWP_MAX_MSGS;
+        if (p->msgs[last].hwnd == hwnd && p->msgs[last].msg == 0x0200u) {
+            p->msgs[last].wparam = wp;
+            p->msgs[last].lparam = lp;
+            p->msgs[last].time = wwp_now_ms(p);
+            p->msgs[last].x = p->mouse_x;
+            p->msgs[last].y = p->mouse_y;
+            return true;
+        }
+    }
     if (p->msg_count >= WWP_MAX_MSGS) return false;
     WWPMsg* m = &p->msgs[p->msg_tail];
+    m->hwnd = hwnd; m->msg = msg; m->wparam = wp; m->lparam = lp;
+    m->time = wwp_now_ms(p); m->x = p->mouse_x; m->y = p->mouse_y;
+    p->msg_tail = (p->msg_tail + 1u) % WWP_MAX_MSGS;
+    p->msg_count++;
+    return true;
+}
+
+bool wwp_post_msg_priority(WWPProcess* p, uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
+    if (p->msg_count >= WWP_MAX_MSGS) return false;
+    // Place right after any already-queued priority socket messages (>= WM_USER = 0x0400)
+    // so network packets preserve strict FIFO order while jumping ahead of mouse/timer noise.
+    uint32_t ins = 0u;
+    while (ins < p->msg_count) {
+        uint32_t idx = (p->msg_head + ins) % WWP_MAX_MSGS;
+        if (p->msgs[idx].msg < 0x0400u) break;
+        ins++;
+    }
+    if (ins == p->msg_count) {
+        return wwp_post_msg(p, hwnd, msg, wp, lp);
+    }
+    for (uint32_t i = p->msg_count; i > ins; i--) {
+        uint32_t dst = (p->msg_head + i) % WWP_MAX_MSGS;
+        uint32_t src = (p->msg_head + i - 1u) % WWP_MAX_MSGS;
+        p->msgs[dst] = p->msgs[src];
+    }
+    uint32_t slot = (p->msg_head + ins) % WWP_MAX_MSGS;
+    WWPMsg* m = &p->msgs[slot];
     m->hwnd = hwnd; m->msg = msg; m->wparam = wp; m->lparam = lp;
     m->time = wwp_now_ms(p); m->x = p->mouse_x; m->y = p->mouse_y;
     p->msg_tail = (p->msg_tail + 1u) % WWP_MAX_MSGS;
@@ -931,6 +993,7 @@ static uint32_t create_window_internal(WWPProcess* p, const char* cls_name, cons
     WWPWindow* win = &p->windows[slot];
     memset(win, 0, sizeof(*win));
     win->used = true;
+    if (slot + 1 > p->max_win_slot) p->max_win_slot = slot + 1;
     win->hwnd = ++p->next_hwnd;
     win->parent = parent;
     win->style = style;
@@ -1052,6 +1115,9 @@ static void destroy_send_ncdestroy_and_free(WWPProcess* p, uint32_t hwnd) {
     w->lb_count = w->lb_cap = 0;
     w->visible = false;
     w->used = false;
+    while (p->max_win_slot > 0 && !p->windows[p->max_win_slot - 1].used) {
+        p->max_win_slot--;
+    }
 }
 
 static void destroy_window_recursive(WWPProcess* p, uint32_t hwnd) {
@@ -1196,10 +1262,11 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
             if (match_offset >= 0) break;
             if (is_peek) {
                 if (empty_spins > 0 || !p->on_idle) break;
-                // Pump host/Android input events once; for PeekMessageA, do NOT re-fire
-                // timers after on_idle() sleeps/advances time, or fast WM_TIMERs can starve
-                // MFC RunModalLoop's idle branch (ShowWindow + cloud animation)!
+                // Pump host/Android input events once; also poll sockets immediately after
+                // ppoll() wakeup so incoming LAN packets dispatch on the exact same call
+                // without firing WM_TIMERs (which would starve MFC RunModalLoop's idle branch).
                 p->on_idle(p);
+                wwp_net_poll(p);
                 empty_spins++;
                 continue;
             }

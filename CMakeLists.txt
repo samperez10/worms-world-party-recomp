@@ -55,6 +55,7 @@ if(ANDROID_ABI)
         android/app/src/main/cpp/android_main.c
     )
     target_compile_definitions(wormsworldparty PRIVATE WWP_ENABLE_MINIAUDIO=1 WWP_ANDROID_APP=1)
+    target_compile_options(wormsworldparty PRIVATE -O3)
     target_include_directories(wormsworldparty PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"
@@ -67,6 +68,7 @@ else()
         ${WWP_RUNTIME_SOURCES}
         tests/host.c
     )
+    target_compile_options(wwp_host PRIVATE -O3)
     target_include_directories(wwp_host PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/runtime"
         "${CMAKE_CURRENT_SOURCE_DIR}/third_party"

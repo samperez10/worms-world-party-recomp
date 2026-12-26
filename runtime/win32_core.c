@@ -13,14 +13,33 @@
 #include <time.h>
 #include <unistd.h>
 
-static uint32_t monotonic_ms(void) {
+static uint64_t monotonic_us(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint32_t)((uint64_t)ts.tv_sec * 1000ull + (uint64_t)ts.tv_nsec / 1000000ull);
+    return (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)ts.tv_nsec / 1000ull;
+}
+
+static uint32_t monotonic_ms(void) {
+    return (uint32_t)(monotonic_us() / 1000ull);
+}
+
+uint64_t wwp_now_us(WWPProcess* p) {
+    uint64_t elapsed = monotonic_us() - p->boot_us;
+#ifdef WWP_ANDROID_APP
+    if (elapsed >= p->paused_us) elapsed -= p->paused_us;
+    else elapsed = 0ull;
+    return elapsed;
+#else
+    return elapsed + p->time_offset_ms * 1000ull;
+#endif
 }
 
 uint32_t wwp_now_ms(WWPProcess* p) {
+#ifdef WWP_ANDROID_APP
+    return (uint32_t)(wwp_now_us(p) / 1000ull);
+#else
     return (monotonic_ms() - p->boot_ms) + (uint32_t)p->time_offset_ms;
+#endif
 }
 
 // ---------------- Heap Allocator (32-byte header with size + power-of-2 freelist) ----------------
@@ -484,7 +503,8 @@ void wwp_process_init(WWPProcess* p, uint8_t* arena, const char* game_dir, const
     p->save_dir = save_dir;
     snprintf(p->cur_dir, sizeof(p->cur_dir), "C:\\WWP");
     p->heap_next = WWP_HEAP_START;
-    p->boot_ms = monotonic_ms();
+    p->boot_us = monotonic_us();
+    p->boot_ms = (uint32_t)(p->boot_us / 1000ull);
     p->next_hwnd = 0x00010000u;
     p->fb_width = 1280u;
     p->fb_height = 720u;
@@ -681,8 +701,28 @@ bool wwp_advapi32_call(WWPProcess* p, const char* name) {
     if (!strcmp(name, "GetUserNameA")) {
         uint32_t buf = wwp_arg(c, 0), len_va = wwp_arg(c, 1);
         if (buf && len_va) {
-            strcpy((char*)(c->mem + buf), "Player");
-            mem_wr32(c->mem, len_va, 7u);
+            const char* env_name = getenv("WWP_PLAYER_NAME");
+            char uname[20];
+            if (env_name && env_name[0]) {
+                snprintf(uname, sizeof(uname), "%.15s", env_name);
+            } else {
+                uint32_t ip_net = wwp_net_get_local_ipv4();
+                uint8_t b0 = (uint8_t)(ip_net & 0xffu);
+                uint8_t b3 = (uint8_t)((ip_net >> 24) & 0xffu);
+                if (b0 != 127u && b3 != 0u) {
+                    snprintf(uname, sizeof(uname), "Worm%u", (unsigned)b3);
+                } else {
+                    snprintf(uname, sizeof(uname), "Worm%u", (unsigned)(100u + ((unsigned)getpid() % 900u)));
+                }
+            }
+            uint32_t cap = mem_rd32(c->mem, len_va);
+            uint32_t n = (uint32_t)strlen(uname);
+            if (cap > 0u) {
+                if (n >= cap) n = cap - 1u;
+                memcpy(c->mem + buf, uname, n);
+                mem_wr8(c->mem, buf + n, 0u);
+            }
+            mem_wr32(c->mem, len_va, n + 1u);
         }
         wwp_ret(c, 2, 1u);
         return true;
@@ -1394,10 +1434,16 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
         uint32_t ms = wwp_arg(c, 0);
 #ifndef WWP_ANDROID_APP
         p->time_offset_ms += (ms > 16u ? 16u : ms);
-#else
-        (void)ms;
-#endif
         if (p->on_idle) p->on_idle(p);
+#else
+        // Skip tiny Sleep(0/1/2) stalls whenever messages are already waiting so
+        // incoming LAN packets and touch inputs dispatch immediately.
+        if (p->on_idle && !(ms <= 2u && p->msg_count > 0u)) {
+            p->sleep_hint_ms = ms;
+            p->on_idle(p);
+            p->sleep_hint_ms = 0u;
+        }
+#endif
         wwp_ret(c, 1, 0);
         return true;
     }

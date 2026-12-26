@@ -125,30 +125,52 @@ static void gdip_draw_image_rect(WWPProcess* p, WWPGdiplusState* st, GdipGraphic
         int32_t ys = y0 < 0 ? -y0 : 0;
         int32_t ye = (y0 + dh > bh) ? (bh - y0) : dh;
         if (xs >= xe || ys >= ye) return;
-        uint32_t sx_base = (uint32_t)xs * sx_step;
-
-        for (int32_t y = ys; y < ye; y++) {
-            int32_t sy = (int32_t)(((int64_t)y * src->height) / dh);
-            if (sy >= src->height) sy = src->height - 1;
-            const uint8_t* srow = src->rgba + (size_t)sy * (size_t)src->width * 4u;
-            uint32_t* drow = dst_argb + (size_t)(y0 + y) * (size_t)bw + x0;
-            uint32_t sx_q = sx_base;
-            for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
-                int32_t sx = (int32_t)(sx_q >> 16);
-                if (sx > sw_max) sx = sw_max;
-                const uint8_t* sp = srow + (size_t)sx * 4u;
-                uint32_t a = sp[3];
-                if (a == 0u) continue;
-                if (a == 255u) {
-                    drow[x] = 0xff000000u | ((uint32_t)sp[0] << 16) | ((uint32_t)sp[1] << 8) | sp[2];
-                } else {
-                    uint32_t dp = drow[x];
-                    uint32_t a1 = a + (a >> 7);
-                    uint32_t ia1 = 256u - a1;
-                    uint32_t nr = ((uint32_t)sp[0] * a1 + ((dp >> 16) & 0xffu) * ia1) >> 8;
-                    uint32_t ng = ((uint32_t)sp[1] * a1 + ((dp >> 8) & 0xffu) * ia1) >> 8;
-                    uint32_t nb = ((uint32_t)sp[2] * a1 + (dp & 0xffu) * ia1) >> 8;
-                    drow[x] = 0xff000000u | (nr << 16) | (ng << 8) | nb;
+        if (dw == src->width && dh == src->height) {
+            int32_t cnt = xe - xs;
+            for (int32_t y = ys; y < ye; y++) {
+                const uint8_t* sp = src->rgba + ((size_t)y * (size_t)src->width + (size_t)xs) * 4u;
+                uint32_t* drow = dst_argb + (size_t)(y0 + y) * (size_t)bw + (x0 + xs);
+                for (int32_t i = 0; i < cnt; i++, sp += 4) {
+                    uint32_t a = sp[3];
+                    if (a == 0u) continue;
+                    if (a == 255u) {
+                        drow[i] = 0xff000000u | ((uint32_t)sp[0] << 16) | ((uint32_t)sp[1] << 8) | sp[2];
+                    } else {
+                        uint32_t dp = drow[i];
+                        uint32_t a1 = a + (a >> 7);
+                        uint32_t ia1 = 256u - a1;
+                        uint32_t nr = ((uint32_t)sp[0] * a1 + ((dp >> 16) & 0xffu) * ia1) >> 8;
+                        uint32_t ng = ((uint32_t)sp[1] * a1 + ((dp >> 8) & 0xffu) * ia1) >> 8;
+                        uint32_t nb = ((uint32_t)sp[2] * a1 + (dp & 0xffu) * ia1) >> 8;
+                        drow[i] = 0xff000000u | (nr << 16) | (ng << 8) | nb;
+                    }
+                }
+            }
+        } else {
+            uint32_t sx_base = (uint32_t)xs * sx_step;
+            for (int32_t y = ys; y < ye; y++) {
+                int32_t sy = (int32_t)(((int64_t)y * src->height) / dh);
+                if (sy >= src->height) sy = src->height - 1;
+                const uint8_t* srow = src->rgba + (size_t)sy * (size_t)src->width * 4u;
+                uint32_t* drow = dst_argb + (size_t)(y0 + y) * (size_t)bw + x0;
+                uint32_t sx_q = sx_base;
+                for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
+                    int32_t sx = (int32_t)(sx_q >> 16);
+                    if (sx > sw_max) sx = sw_max;
+                    const uint8_t* sp = srow + (size_t)sx * 4u;
+                    uint32_t a = sp[3];
+                    if (a == 0u) continue;
+                    if (a == 255u) {
+                        drow[x] = 0xff000000u | ((uint32_t)sp[0] << 16) | ((uint32_t)sp[1] << 8) | sp[2];
+                    } else {
+                        uint32_t dp = drow[x];
+                        uint32_t a1 = a + (a >> 7);
+                        uint32_t ia1 = 256u - a1;
+                        uint32_t nr = ((uint32_t)sp[0] * a1 + ((dp >> 16) & 0xffu) * ia1) >> 8;
+                        uint32_t ng = ((uint32_t)sp[1] * a1 + ((dp >> 8) & 0xffu) * ia1) >> 8;
+                        uint32_t nb = ((uint32_t)sp[2] * a1 + (dp & 0xffu) * ia1) >> 8;
+                        drow[x] = 0xff000000u | (nr << 16) | (ng << 8) | nb;
+                    }
                 }
             }
         }
@@ -161,30 +183,51 @@ static void gdip_draw_image_rect(WWPProcess* p, WWPGdiplusState* st, GdipGraphic
         int32_t ys = dy < 0 ? -dy : 0;
         int32_t ye = (dy + dh > dst->height) ? (dst->height - dy) : dh;
         if (xs >= xe || ys >= ye) return;
-        uint32_t sx_base = (uint32_t)xs * sx_step;
-
-        for (int32_t y = ys; y < ye; y++) {
-            int32_t sy = (int32_t)(((int64_t)y * src->height) / dh);
-            if (sy >= src->height) sy = src->height - 1;
-            const uint8_t* srow = src->rgba + (size_t)sy * (size_t)src->width * 4u;
-            uint8_t* drow = dst->rgba + (size_t)(dy + y) * (size_t)dst->width * 4u + (size_t)dx * 4u;
-            uint32_t sx_q = sx_base;
-            for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
-                int32_t sx = (int32_t)(sx_q >> 16);
-                if (sx > sw_max) sx = sw_max;
-                const uint8_t* sp = srow + (size_t)sx * 4u;
-                uint32_t a = sp[3];
-                if (a == 0u) continue;
-                uint8_t* dp = drow + (size_t)x * 4u;
-                if (a == 255u) {
-                    memcpy(dp, sp, 4);
-                } else {
-                    uint32_t a1 = a + (a >> 7);
-                    uint32_t ia1 = 256u - a1;
-                    dp[0] = (uint8_t)((sp[0] * a1 + dp[0] * ia1) >> 8);
-                    dp[1] = (uint8_t)((sp[1] * a1 + dp[1] * ia1) >> 8);
-                    dp[2] = (uint8_t)((sp[2] * a1 + dp[2] * ia1) >> 8);
-                    dp[3] = (uint8_t)(a + ((dp[3] * ia1) >> 8));
+        if (dw == src->width && dh == src->height) {
+            int32_t cnt = xe - xs;
+            for (int32_t y = ys; y < ye; y++) {
+                const uint8_t* sp = src->rgba + ((size_t)y * (size_t)src->width + (size_t)xs) * 4u;
+                uint8_t* dp = dst->rgba + ((size_t)(dy + y) * (size_t)dst->width + (size_t)(dx + xs)) * 4u;
+                for (int32_t i = 0; i < cnt; i++, sp += 4, dp += 4) {
+                    uint32_t a = sp[3];
+                    if (a == 0u) continue;
+                    if (a == 255u) {
+                        memcpy(dp, sp, 4);
+                    } else {
+                        uint32_t a1 = a + (a >> 7);
+                        uint32_t ia1 = 256u - a1;
+                        dp[0] = (uint8_t)((sp[0] * a1 + dp[0] * ia1) >> 8);
+                        dp[1] = (uint8_t)((sp[1] * a1 + dp[1] * ia1) >> 8);
+                        dp[2] = (uint8_t)((sp[2] * a1 + dp[2] * ia1) >> 8);
+                        dp[3] = (uint8_t)(a + ((dp[3] * ia1) >> 8));
+                    }
+                }
+            }
+        } else {
+            uint32_t sx_base = (uint32_t)xs * sx_step;
+            for (int32_t y = ys; y < ye; y++) {
+                int32_t sy = (int32_t)(((int64_t)y * src->height) / dh);
+                if (sy >= src->height) sy = src->height - 1;
+                const uint8_t* srow = src->rgba + (size_t)sy * (size_t)src->width * 4u;
+                uint8_t* drow = dst->rgba + (size_t)(dy + y) * (size_t)dst->width * 4u + (size_t)dx * 4u;
+                uint32_t sx_q = sx_base;
+                for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
+                    int32_t sx = (int32_t)(sx_q >> 16);
+                    if (sx > sw_max) sx = sw_max;
+                    const uint8_t* sp = srow + (size_t)sx * 4u;
+                    uint32_t a = sp[3];
+                    if (a == 0u) continue;
+                    uint8_t* dp = drow + (size_t)x * 4u;
+                    if (a == 255u) {
+                        memcpy(dp, sp, 4);
+                    } else {
+                        uint32_t a1 = a + (a >> 7);
+                        uint32_t ia1 = 256u - a1;
+                        dp[0] = (uint8_t)((sp[0] * a1 + dp[0] * ia1) >> 8);
+                        dp[1] = (uint8_t)((sp[1] * a1 + dp[1] * ia1) >> 8);
+                        dp[2] = (uint8_t)((sp[2] * a1 + dp[2] * ia1) >> 8);
+                        dp[3] = (uint8_t)(a + ((dp[3] * ia1) >> 8));
+                    }
                 }
             }
         }

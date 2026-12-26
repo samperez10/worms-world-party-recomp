@@ -18,7 +18,7 @@
 
 // ---------------- DirectSound 7 + WinMM mmio* + miniaudio Software Mixer ----------------
 
-#define WWP_DS_MAX_BUFFERS 256
+#define WWP_DS_MAX_BUFFERS 512
 #define WWP_MMIO_MAX_FILES 64
 #define WWP_MIX_RATE       44100u
 
@@ -69,6 +69,7 @@ typedef struct {
     WWPMmioFile mmio[WWP_MMIO_MAX_FILES];
     uint64_t mixed_frames;
     uint64_t active_play_calls;
+    uint32_t mix_rate;
 #ifdef WWP_ENABLE_MINIAUDIO
     ma_device device;
     bool device_started;
@@ -80,6 +81,7 @@ static WWPAudioState* ensure_audio(WWPProcess* p) {
     WWPAudioState* st = (WWPAudioState*)calloc(1, sizeof(WWPAudioState));
     pthread_mutex_init(&st->lock, NULL);
     st->lock_init = true;
+    st->mix_rate = WWP_MIX_RATE;
     p->audio_state = st;
     return st;
 }
@@ -98,10 +100,33 @@ static void start_audio_device_if_needed(WWPProcess* p, WWPAudioState* st) {
     ma_device_config cfg = ma_device_config_init(ma_device_type_playback);
     cfg.playback.format = ma_format_f32;
     cfg.playback.channels = 2;
-    cfg.sampleRate = WWP_MIX_RATE;
     cfg.dataCallback = wwp_ma_callback;
     cfg.pUserData = p;
+#ifdef WWP_ANDROID_APP
+    // Open at native hardware sample rate (0 -> typically 48 kHz) + Game usage + Low Latency
+    // so Android AudioFlinger grants true AAudio FastTrack (~10-20 ms) instead of ~120 ms resampled output.
+    cfg.sampleRate = 0;
+    cfg.aaudio.usage = ma_aaudio_usage_game;
+    cfg.performanceProfile = ma_performance_profile_low_latency;
+    cfg.periodSizeInMilliseconds = 10;
+    cfg.periods = 2;
+    ma_result rc = ma_device_init(NULL, &cfg, &st->device);
+    if (rc != MA_SUCCESS) {
+        cfg.periodSizeInMilliseconds = 0;
+        cfg.periods = 0;
+        rc = ma_device_init(NULL, &cfg, &st->device);
+    }
+    if (rc != MA_SUCCESS) {
+        cfg.performanceProfile = ma_performance_profile_conservative;
+        cfg.sampleRate = WWP_MIX_RATE;
+        rc = ma_device_init(NULL, &cfg, &st->device);
+    }
+    if (rc == MA_SUCCESS) {
+#else
+    cfg.sampleRate = WWP_MIX_RATE;
     if (ma_device_init(NULL, &cfg, &st->device) == MA_SUCCESS) {
+#endif
+        st->mix_rate = st->device.sampleRate ? st->device.sampleRate : WWP_MIX_RATE;
         if (ma_device_start(&st->device) == MA_SUCCESS) {
             st->device_started = true;
         } else {
@@ -169,7 +194,8 @@ void wwp_audio_mix_frames(WWPProcess* p, float* out_stereo, uint32_t frame_count
         uint32_t total_frames = b->data_size / frame_bytes;
         if (total_frames == 0) continue;
 
-        double step = (double)(b->freq ? b->freq : (b->sample_rate ? b->sample_rate : 22050u)) / (double)WWP_MIX_RATE;
+        double mix_rate = (double)(st->mix_rate ? st->mix_rate : WWP_MIX_RATE);
+        double step = (double)(b->freq ? b->freq : (b->sample_rate ? b->sample_rate : 22050u)) / mix_rate;
         float gl = b->gain_l, gr = b->gain_r;
         if (gl == 0.0f && gr == 0.0f) {
             b->play_frame += step * (double)frame_count;

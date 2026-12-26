@@ -93,9 +93,132 @@ static void zero_mouse_deltas(uint8_t* mem, uint32_t app, int32_t anchor_x, int3
     }
 }
 
+static inline bool wwp_net_sock_valid(const uint8_t* mem, uint32_t sock_va) {
+    if (!wwp_ptr_ok(sock_va, 0x120u)) return false;
+    uint32_t vtbl = mem_rd32(mem, sock_va);
+    return wwp_ptr_ok(vtbl, 0x40u);
+}
+
+static void wwp_sanitize_net_peers(uint8_t* mem, uint32_t ns) {
+    if (!wwp_ptr_ok(ns, 0x24b8u)) return;
+    uint32_t my_id = mem_rd32(mem, ns + 0x08u);
+    int32_t num_players = (int32_t)mem_rd32(mem, ns + 0x04u);
+    if (num_players < 0) num_players = 0;
+    if (num_players > 13) num_players = 13;
+    if (my_id == 0u) {
+        for (int32_t i = 1; i < num_players; i++) {
+            int32_t st = (int32_t)mem_rd32(mem, ns + 0x1ba8u + (uint32_t)i * 4u);
+            if (st > 0) {
+                uint32_t sock = mem_rd32(mem, ns + 0x1bdcu + (uint32_t)(i - 1) * 4u);
+                if (!wwp_net_sock_valid(mem, sock)) {
+                    mem_wr32(mem, ns + 0x1ba8u + (uint32_t)i * 4u, 0xfffffffeu);
+                }
+            }
+        }
+    } else {
+        int32_t st0 = (int32_t)mem_rd32(mem, ns + 0x1ba8u);
+        if (st0 > 0) {
+            uint32_t sock = mem_rd32(mem, ns + 0x1bdcu);
+            if (!wwp_net_sock_valid(mem, sock)) {
+                mem_wr32(mem, ns + 0x1ba8u, 0xfffffffeu);
+            }
+        }
+    }
+}
+
 bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) {
     WWPProcess* p = (WWPProcess*)ctx;
     if (!p || ctx->module_id != 0u) return false;
+
+    // -1. Real-time Wi-Fi LAN packet flushing (sub_438a40 = CGameNet::Tick in gamenet.cpp):
+    //     w2.exe's 1999 dial-up batching holds queued move/aim/attack commands in RAM until
+    //     flush_countdown ([ecx + 0x14]) ticks down 50-100 frames (1,000-2,000 ms!) or 75%
+    //     of a 4 KB FIFO fills. Clamping flush_countdown to 0 flushes every queued input on
+    //     the very same 20 ms tick while remaining 100% wire-compatible with PC WWP v1.1.34.
+    if (va == 0x00438a40u) {
+        uint32_t gnet = ctx->ecx;
+        if (wwp_ptr_ok(gnet, 0x20u)) {
+            if ((int32_t)mem_rd32(ctx->mem, gnet + 0x14u) > 0) {
+                mem_wr32(ctx->mem, gnet + 0x14u, 0u);
+            }
+            orig(ctx);
+            mem_wr32(ctx->mem, gnet + 0x14u, 0u);
+            return true;
+        }
+        return false;
+    }
+
+    // -2. Defensive Host/Client NetworkSession NULL peer_sockets[] guards:
+    //     Prevents Unimplemented at 0x00000000 if a peer drops or desyncs right at match start.
+    if (va == 0x004a3980u) {
+        uint32_t ns = ctx->ecx;
+        orig(ctx);
+        wwp_sanitize_net_peers(ctx->mem, ns);
+        return true;
+    }
+    if (va == 0x004a4860u || va == 0x004a4670u) {
+        wwp_sanitize_net_peers(ctx->mem, ctx->ecx);
+        return false;
+    }
+    if (va == 0x004a3c10u) { // NetworkSession::ClosePeerSocket(player_id, reason) -> ret 8
+        uint32_t ns = ctx->ecx;
+        if (wwp_ptr_ok(ns, 0x24b8u)) {
+            uint32_t my_id = mem_rd32(ctx->mem, ns + 0x08u);
+            uint32_t pid = wwp_arg(ctx, 0);
+            int32_t idx = (my_id == 0u) ? ((int32_t)pid - 1) : 0;
+            bool touches_sock = (my_id == 0u) ? (idx >= 0 && idx < 12) : (pid == 0u);
+            if (touches_sock) {
+                uint32_t sock = mem_rd32(ctx->mem, ns + 0x1bdcu + (uint32_t)idx * 4u);
+                if (!wwp_net_sock_valid(ctx->mem, sock)) {
+                    if (pid < 13u) mem_wr32(ctx->mem, ns + 0x1ba8u + pid * 4u, 0xfffffffeu);
+                    if (my_id != 0u && pid == 0u) {
+                        int32_t n = (int32_t)mem_rd32(ctx->mem, ns + 0x04u);
+                        if (n > 13) n = 13;
+                        for (int32_t i = 1; i < n; i++) {
+                            mem_wr32(ctx->mem, ns + 0x1ba8u + (uint32_t)i * 4u, 0xfffffffeu);
+                        }
+                    }
+                    wwp_ret(ctx, 2, 0u);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (va == 0x004a3ca0u) { // NetworkSession::GetPeerQueueUsage(player_id) -> ret 4
+        uint32_t ns = ctx->ecx;
+        if (wwp_ptr_ok(ns, 0x24b8u)) {
+            uint32_t my_id = mem_rd32(ctx->mem, ns + 0x08u);
+            uint32_t pid = wwp_arg(ctx, 0);
+            if (pid != my_id) {
+                int32_t idx = (my_id == 0u) ? ((int32_t)pid - 1) : 0;
+                if (idx < 0 || idx >= 12 ||
+                    !wwp_net_sock_valid(ctx->mem, mem_rd32(ctx->mem, ns + 0x1bdcu + (uint32_t)idx * 4u))) {
+                    wwp_ret(ctx, 1, 0u);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    if (va == 0x004a3d20u) { // NetworkSession::SendBlock(buf, len) -> ret 8
+        uint32_t ns = ctx->ecx;
+        if (wwp_ptr_ok(ns, 0x24b8u)) {
+            wwp_sanitize_net_peers(ctx->mem, ns);
+            uint32_t my_id = mem_rd32(ctx->mem, ns + 0x08u);
+            if (my_id != 0u && !wwp_net_sock_valid(ctx->mem, mem_rd32(ctx->mem, ns + 0x1bdcu))) {
+                wwp_ret(ctx, 2, 0u);
+                return true;
+            }
+        }
+        return false;
+    }
+    if (va == 0x004d7910u) {
+        if (mem_rd32(ctx->mem, 0x00a49dd4u) == 0u) {
+            mem_wr32(ctx->mem, 0x00a49dd4u, 0x004d7eb0u);
+        }
+        return false;
+    }
 
     // 0. CPalette::Load(path, start, end) (sub_5d8e60, __thiscall, ret 0xc):
     //    Wraps CFile::CFile(path, 0x8000) in MSVC try/catch(CFileException*) { return false; }.

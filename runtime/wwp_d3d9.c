@@ -10,9 +10,9 @@
 // Lean Direct3D 9 + D3DX9 (Fade.fx + texture loader) software/GLES2 compositor
 // for Worms World Party Remastered's reBackendD3D9 / reBackendD3D9Soft.
 
-#define D3D9_MAX_TEXTURES 128
-#define D3D9_MAX_VBS      32
-#define D3D9_MAX_SURFACES 64
+#define D3D9_MAX_TEXTURES 256
+#define D3D9_MAX_VBS      64
+#define D3D9_MAX_SURFACES 128
 
 // Sub-ranges inside WWP_COM_D3D9_BASE..WWP_COM_D3D9_LIMIT (stride 4 bytes per method):
 #define D3D9_OFF_D3D      0u    //   0..31   (IDirect3D9)
@@ -78,6 +78,17 @@ typedef struct {
     float fade_amount;
     float fade_color[4]; // r, g, b, a
     uint32_t fx_tex_va;
+
+    // Deferred Clear() + Zero-Copy Direct Texture Present state
+    bool pending_clear;
+    uint32_t pending_clear_color;
+    bool direct_active;
+    uint32_t direct_tex_va;
+    uint32_t direct_w;
+    uint32_t direct_h;
+    bool direct_do_fade;
+    float direct_fade_amount;
+    float direct_fade_color[3];
 
     WWPD3DTexture textures[D3D9_MAX_TEXTURES];
     WWPD3DVertexBuffer vbs[D3D9_MAX_VBS];
@@ -231,6 +242,81 @@ static inline uint32_t sample_tex_argb(const uint8_t* mem, const WWPD3DTexture* 
     return 0xff000000u | ((uint32_t)l << 16) | ((uint32_t)l << 8) | l;
 }
 
+static void d3d9_flush_clear(WWPProcess* p, WWPD3D9State* st) {
+    if (!st->pending_clear) return;
+    st->pending_clear = false;
+    if (!p->fb_rgba || p->fb_width == 0 || p->fb_height == 0) return;
+    uint32_t color = st->pending_clear_color;
+    uint32_t n = p->fb_width * p->fb_height;
+    uint32_t* dst = p->fb_rgba;
+    for (uint32_t i = 0; i < n; i++) dst[i] = color;
+    p->fb_dirty = true;
+}
+
+static void d3d9_materialize_direct(WWPProcess* p, WWPD3D9State* st) {
+    if (!st->direct_active) return;
+    st->direct_active = false;
+    if (!p->fb_rgba || p->fb_width == 0 || p->fb_height == 0) return;
+    if (!st->direct_tex_va || st->direct_w == 0 || st->direct_h == 0) return;
+
+    const uint32_t* src_base = (const uint32_t*)(p->cpu.mem + st->direct_tex_va);
+    uint32_t sw = st->direct_w, sh = st->direct_h;
+    uint32_t dw = p->fb_width, dh = p->fb_height;
+    bool do_fade = st->direct_do_fade && st->direct_fade_amount > 0.001f;
+
+    if (!do_fade && sw == dw && sh == dh) {
+        size_t n = (size_t)dw * (size_t)dh;
+        uint32_t* dst = p->fb_rgba;
+        for (size_t i = 0; i < n; i++) dst[i] = src_base[i] | 0xff000000u;
+        p->fb_dirty = true;
+        return;
+    }
+
+    uint32_t u_step = (uint32_t)(((uint64_t)sw << 16) / dw);
+    uint32_t v_step = (uint32_t)(((uint64_t)sh << 16) / dh);
+    uint32_t fa_i = do_fade ? (uint32_t)(st->direct_fade_amount * 256.0f + 0.5f) : 0u;
+    if (fa_i > 256u) fa_i = 256u;
+    uint32_t inv_fa_i = 256u - fa_i;
+    uint32_t fr_i = do_fade ? (uint32_t)(st->direct_fade_color[0] * 255.0f * (float)fa_i + 0.5f) : 0u;
+    uint32_t fg_i = do_fade ? (uint32_t)(st->direct_fade_color[1] * 255.0f * (float)fa_i + 0.5f) : 0u;
+    uint32_t fb_i = do_fade ? (uint32_t)(st->direct_fade_color[2] * 255.0f * (float)fa_i + 0.5f) : 0u;
+
+    uint32_t v_cur = v_step >> 1;
+    for (uint32_t y = 0; y < dh; y++, v_cur += v_step) {
+        uint32_t ty = v_cur >> 16;
+        if (ty >= sh) ty = sh - 1u;
+        const uint32_t* srow = src_base + (size_t)ty * sw;
+        uint32_t* drow = p->fb_rgba + (size_t)y * dw;
+        if (!do_fade) {
+            if (sw == dw) {
+                for (uint32_t x = 0; x < dw; x++) drow[x] = srow[x] | 0xff000000u;
+            } else {
+                uint32_t u_cur = u_step >> 1;
+                for (uint32_t x = 0; x < dw; x++, u_cur += u_step) {
+                    uint32_t tx = u_cur >> 16;
+                    if (tx >= sw) tx = sw - 1u;
+                    drow[x] = srow[tx] | 0xff000000u;
+                }
+            }
+        } else {
+            uint32_t u_cur = u_step >> 1;
+            for (uint32_t x = 0; x < dw; x++, u_cur += u_step) {
+                uint32_t tx = (sw == dw) ? x : (u_cur >> 16);
+                if (tx >= sw) tx = sw - 1u;
+                uint32_t px = srow[tx];
+                uint32_t r = (((px >> 16) & 0xffu) * inv_fa_i + fr_i) >> 8;
+                uint32_t g = (((px >> 8) & 0xffu) * inv_fa_i + fg_i) >> 8;
+                uint32_t b = ((px & 0xffu) * inv_fa_i + fb_i) >> 8;
+                if (r > 255u) r = 255u;
+                if (g > 255u) g = 255u;
+                if (b > 255u) b = 255u;
+                drow[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+    p->fb_dirty = true;
+}
+
 static void d3d9_draw_quad(WWPProcess* p, WWPD3D9State* st, uint32_t prim_type, uint32_t start_vtx, uint32_t prim_count) {
     if (!p->fb_rgba || p->fb_width == 0 || p->fb_height == 0) return;
     WWPD3DVertexBuffer* vb = find_vb(st, st->bound_vb_va);
@@ -298,6 +384,35 @@ static void d3d9_draw_quad(WWPProcess* p, WWPD3D9State* st, uint32_t prim_type, 
     float fg = st->fade_color[1] * 255.0f * fa;
     float fb_c = st->fade_color[2] * 255.0f * fa;
     bool blend = st->alpha_blend && tex->has_alpha;
+
+    // Zero-Copy Direct Texture Present fast path:
+    // A fullscreen opaque 32-bit quad overwrites the entire backbuffer, so discard any deferred
+    // Clear() and hand the guest texture buffer directly to the GLES2 GPU (hardware scaling + GPU Fade.fx).
+    if (!blend && !st->alpha_test && tex->bpp == 4u && tex->pitch == tex->width * 4u &&
+        cx0 == 0 && cy0 == 0 && cx1 == (int32_t)p->fb_width && cy1 == (int32_t)p->fb_height &&
+        x0 <= 1 && y0 <= 1 && x1 >= (int32_t)p->fb_width - 1 && y1 >= (int32_t)p->fb_height - 1 &&
+        fabsf(min_u) < 0.01f && fabsf(max_u - 1.0f) < 0.01f &&
+        fabsf(min_v) < 0.01f && fabsf(max_v - 1.0f) < 0.01f) {
+        st->pending_clear = false;
+        st->direct_active = true;
+        st->direct_tex_va = tex->bits_va;
+        st->direct_w = tex->width;
+        st->direct_h = tex->height;
+        st->direct_do_fade = do_fade;
+        st->direct_fade_amount = do_fade ? fa : 0.0f;
+        st->direct_fade_color[0] = st->fade_color[0];
+        st->direct_fade_color[1] = st->fade_color[1];
+        st->direct_fade_color[2] = st->fade_color[2];
+        p->fb_dirty = true;
+        return;
+    }
+
+    // Materialize any prior fullscreen direct quad or deferred Clear() before compositing overlays
+    if (st->direct_active) {
+        d3d9_materialize_direct(p, st);
+    } else if (st->pending_clear) {
+        d3d9_flush_clear(p, st);
+    }
 
     // Fast path: 1:1 unscaled opaque A8R8G8B8/X8R8G8B8 blit with no fade
     if (!do_fade && !blend && !st->alpha_test && tex->bpp == 4u &&
@@ -676,8 +791,25 @@ bool wwp_d3d9_com_call(WWPProcess* p, uint32_t va) {
         }
         case 17: // Present(this, pSourceRect, pDestRect, hDestWindowOverride, pDirtyRegion)
             p->in_game_d3d9 = true;
-            p->fb_dirty = true;
-            wwp_present_framebuffer(p);
+            if (st->direct_active) {
+                if (p->on_present_ex) {
+                    p->present_count++;
+                    p->fb_dirty = false;
+                    p->on_present_ex(p, (const uint32_t*)(c->mem + st->direct_tex_va),
+                                     st->direct_w, st->direct_h,
+                                     p->fb_width, p->fb_height,
+                                     st->direct_do_fade ? st->direct_fade_amount : 0.0f,
+                                     st->direct_fade_color[0], st->direct_fade_color[1], st->direct_fade_color[2]);
+                    st->direct_active = false;
+                } else {
+                    d3d9_materialize_direct(p, st);
+                    wwp_present_framebuffer(p);
+                }
+            } else {
+                if (st->pending_clear) d3d9_flush_clear(p, st);
+                p->fb_dirty = true;
+                wwp_present_framebuffer(p);
+            }
             wwp_ret(c, 5, 0u);
             return true;
         case 18: { // GetBackBuffer(this, iSwapChain, iBackBuffer, Type, ppBackBuffer)
@@ -742,11 +874,9 @@ bool wwp_d3d9_com_call(WWPProcess* p, uint32_t va) {
         case 42: st->in_scene = false; wwp_ret(c, 1, 0u); return true; // EndScene
         case 43: { // Clear(this, Count, pRects, Flags, Color, Z, Stencil) -> 7 args
             uint32_t color = wwp_arg(c, 4) | 0xff000000u;
-            if (p->fb_rgba) {
-                uint32_t n = p->fb_width * p->fb_height;
-                for (uint32_t i = 0; i < n; i++) p->fb_rgba[i] = color;
-                p->fb_dirty = true;
-            }
+            st->pending_clear = true;
+            st->pending_clear_color = color;
+            st->direct_active = false;
             wwp_ret(c, 7, 0u);
             return true;
         }
@@ -822,6 +952,9 @@ bool wwp_d3d9_com_call(WWPProcess* p, uint32_t va) {
             if (t) {
                 t->refcount--;
                 if (t->refcount <= 0) {
+                    if (st->direct_active && st->direct_tex_va == t->bits_va) {
+                        st->direct_active = false;
+                    }
                     if (t->bits_va) wwp_heap_free(p, t->bits_va);
                     if (t->surf_obj_va && t->surf_obj_va != t->obj_va) wwp_heap_free(p, t->surf_obj_va);
                     wwp_heap_free(p, t->obj_va);
@@ -895,6 +1028,9 @@ bool wwp_d3d9_com_call(WWPProcess* p, uint32_t va) {
             if (t) {
                 t->refcount--;
                 if (t->refcount <= 0) {
+                    if (st->direct_active && st->direct_tex_va == t->bits_va) {
+                        st->direct_active = false;
+                    }
                     if (t->bits_va) wwp_heap_free(p, t->bits_va);
                     if (t->surf_obj_va && t->surf_obj_va != t->obj_va) wwp_heap_free(p, t->surf_obj_va);
                     wwp_heap_free(p, t->obj_va);

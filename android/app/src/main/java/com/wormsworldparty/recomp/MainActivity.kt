@@ -131,6 +131,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private external fun nativeGetEscMenuRect(sid: Long, outRect: FloatArray): Boolean
     private external fun nativeIsPointInEditField(sid: Long, gx: Int, gy: Int): Boolean
     private external fun nativeGetLastError(sid: Long): String?
+    private external fun nativeIsLanActive(sid: Long): Boolean
+    private external fun nativeGetLanRttMs(sid: Long): Int
     private external fun nativeRequestQuit(sid: Long)
     private external fun nativeQuitMatchToMenu(sid: Long)
     private external fun nativeShutdown()
@@ -159,6 +161,10 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var backCallback: OnBackInvokedCallback? = null
     private var exitDialog: AlertDialog? = null
     private var multicastLock: WifiManager.MulticastLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var lanActive = false
+    private var lanRttMs = -1
+    private var lastLanPollMs = 0L
     private var weaponPanelOpen = false
     private var escMenuOpen = false
     private var escConfirmOpenedMs = 0L
@@ -297,6 +303,19 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 if (wantIme != imeActive) {
                     imeActive = wantIme
                     if (wantIme) showSoftKeyboard() else hideSoftKeyboard()
+                }
+                if (quickMenu.isExpanded) {
+                    val nowMs = SystemClock.uptimeMillis()
+                    if (nowMs - lastLanPollMs >= 500L) {
+                        lastLanPollMs = nowMs
+                        val nowLan = nativeIsLanActive(sessionId)
+                        val nowRtt = if (nowLan) nativeGetLanRttMs(sessionId) else -1
+                        if (nowLan != lanActive || nowRtt != lanRttMs) {
+                            lanActive = nowLan
+                            lanRttMs = nowRtt
+                            syncQuickMenuState()
+                        }
+                    }
                 }
             }
             uiHandler.postDelayed(this, 60L)
@@ -553,25 +572,47 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         }.getOrNull()
     }
 
-    private fun acquireMulticastLock() {
+    private fun acquireNetworkLocks() {
         runCatching {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             if (multicastLock == null) {
-                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
                 multicastLock = wm?.createMulticastLock("wwp_wifi_lan")?.apply {
                     setReferenceCounted(false)
                 }
             }
             if (multicastLock?.isHeld == false) multicastLock?.acquire()
+            if (wifiLock == null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = wm?.createWifiLock(mode, "wwp_wifi_low_latency")?.apply {
+                    setReferenceCounted(false)
+                }
+            }
+            if (wifiLock?.isHeld == false) wifiLock?.acquire()
         }
     }
 
-    private fun releaseMulticastLock() {
+    private fun releaseNetworkLocks() {
         runCatching {
             if (multicastLock?.isHeld == true) multicastLock?.release()
+        }
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
         }
     }
 
     private fun syncQuickMenuState() {
+        if (nativeLoaded && gameStarted && sessionId != 0L) {
+            lanActive = nativeIsLanActive(sessionId)
+            lanRttMs = if (lanActive) nativeGetLanRttMs(sessionId) else -1
+        } else {
+            lanActive = false
+            lanRttMs = -1
+        }
         quickMenu.updateState(
             WwpQuickMenuOverlay.State(
                 inMatch = inMatch,
@@ -581,7 +622,9 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                 touchControls = hudEnabled,
                 hideCursor = hideCursor,
                 fuseSeconds = currentFuse,
-                wifiIp = getLocalWifiIp()
+                wifiIp = getLocalWifiIp(),
+                lanActive = lanActive,
+                lanRttMs = lanRttMs
             )
         )
     }
@@ -1332,7 +1375,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onResume() {
         super.onResume()
         applyImmersiveFullscreen()
-        acquireMulticastLock()
+        WwpLanKeepAliveService.stop(this)
+        acquireNetworkLocks()
         syncQuickMenuState()
         if (nativeLoaded && gameStarted && sessionId != 0L) {
             nativeSetPaused(sessionId, false)
@@ -1344,12 +1388,20 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
         super.onPause()
         stopPolling()
         cancelLongPress()
-        releaseMulticastLock()
         touchHud.releaseAllHeldKeys()
         releaseAllStickKeys()
         if (imeActive) {
             imeActive = false
             hideSoftKeyboard()
+        }
+        val keepLanAlive = nativeLoaded && gameStarted && sessionId != 0L && nativeIsLanActive(sessionId)
+        if (keepLanAlive) {
+            // Active Wi-Fi LAN session: keep network locks & quiet Foreground Service so
+            // Android doesn't throttle sockets while minimized (auto-cleared on resume/exit).
+            WwpLanKeepAliveService.start(this)
+        } else {
+            WwpLanKeepAliveService.stop(this)
+            releaseNetworkLocks()
         }
         if (nativeLoaded && gameStarted && sessionId != 0L) {
             nativeSetPaused(sessionId, true)
@@ -1359,7 +1411,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     override fun onDestroy() {
         stopPolling()
         cancelLongPress()
-        releaseMulticastLock()
+        WwpLanKeepAliveService.stop(this)
+        releaseNetworkLocks()
         uiScope.cancel()
         exitDialog?.dismiss()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && backCallback != null) {

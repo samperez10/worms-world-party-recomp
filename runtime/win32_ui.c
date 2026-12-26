@@ -637,6 +637,17 @@ bool wwp_ui_is_point_in_edit(WWPProcess* p, int32_t x, int32_t y) {
     return w && w->ctrl_kind == WWP_CTRL_EDIT && w->visible && w->enabled && !(w->style & 0x0800u);
 }
 
+static bool is_window_input_enabled(WWPProcess* p, WWPWindow* w) {
+    if (!w || !w->used || !w->visible || !w->enabled) return false;
+    WWPWindow* cur = w;
+    for (int depth = 0; depth < 16 && (cur->style & 0x40000000u) && cur->parent; depth++) {
+        WWPWindow* par = find_win(p, cur->parent);
+        if (!par || !par->visible || !par->enabled) return false;
+        cur = par;
+    }
+    return true;
+}
+
 void wwp_inject_mouse_button(WWPProcess* p, int button, bool down, int32_t x, int32_t y) {
     uint32_t prev_buttons = p->mouse_buttons;
     p->mouse_x = x; p->mouse_y = y;
@@ -681,10 +692,21 @@ void wwp_inject_mouse_button(WWPProcess* p, int button, bool down, int32_t x, in
     p->key_state[(button == 0) ? 0x01 : 0x02] = down ? 0x80 : 0x00;
     uint32_t target = hit_test_window(p, x, y);
     if (!target) return;
+    WWPWindow* tw = find_win(p, target);
+    // Authentic Win32: disabled controls (WS_DISABLED / EnableWindow(FALSE)) must NEVER
+    // receive mouse clicks or double-clicks! Subclassed MFC CButtonBase buttons (such as
+    // LAN START before teams/ready or Mission PLAY before selecting a mission) bypass
+    // WWP_PROC_BUTTON and fire BN_CLICKED unconditionally if WM_LBUTTONDOWN/UP reach them.
+    if (!wwp_find_worms2_hwnd(p) && !is_window_input_enabled(p, tw) && (down || target != p->capture_hwnd)) {
+        if (button == 0 && !down && p->builtin_drag_capture_hwnd) {
+            if (p->capture_hwnd == p->builtin_drag_capture_hwnd) p->capture_hwnd = 0;
+            p->builtin_drag_capture_hwnd = 0;
+        }
+        return;
+    }
     // Open IME when user taps an editable EDIT control (including subclassed
     // CEdit boxes), and blur/dismiss IME when tapping outside a focused EDIT.
     if (down && button == 0) {
-        WWPWindow* tw = find_win(p, target);
         if (tw && tw->ctrl_kind == WWP_CTRL_EDIT && tw->visible && tw->enabled && !(tw->style & 0x0800u)) {
             update_focus_and_ime(p, target, true);
         } else if (p->focus_hwnd && p->focus_hwnd != target) {
@@ -712,6 +734,8 @@ void wwp_inject_mouse_dblclk(WWPProcess* p, int button, int32_t x, int32_t y) {
     p->mouse_x = x; p->mouse_y = y;
     uint32_t target = hit_test_window(p, x, y);
     if (!target) return;
+    WWPWindow* tw = find_win(p, target);
+    if (!wwp_find_worms2_hwnd(p) && !is_window_input_enabled(p, tw)) return;
     int32_t ox = 0, oy = 0;
     wwp_ui_get_window_origin(p, target, &ox, &oy);
     uint32_t lp = ((uint32_t)((y - oy) & 0xffff) << 16) | (uint32_t)((x - ox) & 0xffff);

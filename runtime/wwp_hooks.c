@@ -220,6 +220,29 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
         return false;
     }
 
+    // -3. CLandGen::PlaceBridges (0x00493f10, ret 4) & PlotBridge (0x00493ab0, ret 0xc):
+    //     When sub_494950 is invoked with *p_places == 0, w2.exe skips loading
+    //     bridge-l.img/bridge.img/bridge-r.img (leaving [ecx+0x38..0x40] == NULL)
+    //     yet sub_494340 still calls PlaceBridges -> PlotBridge -> call [NULL->vtbl+0x1c].
+    //     Skip bridge placement cleanly if any bridge sprite pointer/vtable is NULL.
+    if (va == 0x00493f10u || va == 0x00493ab0u) {
+        uint32_t lg = ctx->ecx;
+        bool ok = wwp_ptr_ok(lg, 0x44u);
+        if (ok) {
+            uint32_t bl = mem_rd32(ctx->mem, lg + 0x38u);
+            uint32_t bm = mem_rd32(ctx->mem, lg + 0x3cu);
+            uint32_t br = mem_rd32(ctx->mem, lg + 0x40u);
+            ok = wwp_ptr_ok(bl, 4u) && wwp_ptr_ok(mem_rd32(ctx->mem, bl), 0x20u) &&
+                 wwp_ptr_ok(bm, 4u) && wwp_ptr_ok(mem_rd32(ctx->mem, bm), 0x20u) &&
+                 wwp_ptr_ok(br, 4u) && wwp_ptr_ok(mem_rd32(ctx->mem, br), 0x20u);
+        }
+        if (!ok) {
+            wwp_ret(ctx, (va == 0x00493f10u) ? 1u : 3u, 0u);
+            return true;
+        }
+        return false;
+    }
+
     // 0. CPalette::Load(path, start, end) (sub_5d8e60, __thiscall, ret 0xc):
     //    Wraps CFile::CFile(path, 0x8000) in MSVC try/catch(CFileException*) { return false; }.
     //    Terrain Editor probes optional palettes like graphics\water\blue.pal that do not
@@ -327,7 +350,9 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
 bool wwp_ui_is_match_ready(WWPProcess* p) {
     uint32_t env = 0;
     if (!get_in_match_session(p, NULL, &env)) return false;
-    return get_active_cam_mgr(p, env) != 0u;
+    if (get_active_cam_mgr(p, env) != 0u) return true;
+    uint32_t cam = mem_rd32(p->cpu.mem, env + 0x9318u);
+    return wwp_ptr_ok(cam, 0x10u);
 }
 
 bool wwp_ui_get_weapon_panel_info(WWPProcess* p, WWPWeaponPanelInfo* out) {

@@ -38,6 +38,8 @@ WWP_HOOK_VAS: set[int] = {
     0x00446F30,  # Weapon Panel pointer cursor sprite draw (Hide Cursor)
     0x00454F10,  # Camera manager tick (capture active_cam_mgr)
     0x004582C0,  # Turn / Weapon Panel manager tick (capture active_turn_mgr)
+    0x00493AB0,  # CLandGen::PlotBridge (guard NULL bridge_left/mid/right when places==0)
+    0x00493F10,  # CLandGen::PlaceBridges (guard NULL bridge sprites when places==0)
     0x004A3980,  # NetworkSession::Init (sanitize NULL Host peer_sockets[])
     0x004A3C10,  # NetworkSession::ClosePeerSocket (NULL socket guard)
     0x004A3CA0,  # NetworkSession::GetPeerQueueUsage (NULL socket guard)

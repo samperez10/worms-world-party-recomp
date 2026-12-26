@@ -262,7 +262,8 @@ static uint32_t drain_events(WWPAndroidSession* s) {
 }
 
 static bool detect_in_match(WWPAndroidSession* s, WWPProcess* p,
-                            const uint32_t* rgba, uint32_t w, uint32_t h) {
+                            const uint32_t* rgba, uint32_t w, uint32_t h,
+                            float fade_amount) {
     if (!wwp_is_in_match(p)) {
         s->match_gameplay_started = false;
         return false;
@@ -271,7 +272,9 @@ static bool detect_in_match(WWPAndroidSession* s, WWPProcess* p,
     // panning into dark sky, map borders, night themes, or caverns NEVER hides the HUD!
     if (s->match_gameplay_started) return true;
     if (!wwp_ui_is_match_ready(p)) return false;
-    // Wait until the black cake loading screen finishes fading into the first lit frame.
+    // Wait until Fade.fx finishes fading in from black and at least 2% of pixels are lit
+    // (a 20% threshold previously blocked dark Space/Night/Cavern & Multiplayer Mission maps).
+    if (fade_amount > 0.90f) return false;
     if (rgba && w > 0 && h > 0) {
         uint32_t total = w * h;
         uint32_t step = total > 2048u ? (total / 2048u) : 1u;
@@ -280,7 +283,7 @@ static bool detect_in_match(WWPAndroidSession* s, WWPProcess* p,
             sampled++;
             if ((rgba[i] & 0x00fcfcfcu) != 0u) lit++;
         }
-        if (sampled > 0 && (lit * 100u) < (sampled * 20u)) return false;
+        if (sampled > 0 && (lit * 100u) < (sampled * 2u)) return false;
     }
     s->match_gameplay_started = true;
     return true;
@@ -346,7 +349,7 @@ static void on_game_present_ex(WWPProcess* p, const uint32_t* rgba,
     if (!s->fb_back) return;
     memcpy(s->fb_back, rgba, bytes);
 
-    bool in_match_now = detect_in_match(s, p, rgba, src_w, src_h);
+    bool in_match_now = detect_in_match(s, p, rgba, src_w, src_h, fade_amount);
     int32_t lx = 0, ly = 0, lw = 0, lh = 0;
     bool on_mm = detect_main_menu_logo(p, in_match_now, &lx, &ly, &lw, &lh);
     WWPWeaponPanelInfo wpi;

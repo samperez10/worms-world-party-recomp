@@ -1053,6 +1053,10 @@ static void on_idle(WWPProcess* p) {
                 if (g_lan_client) save_shot("lan_client_lobby.ppm");
             }
             if (g_lan_host) {
+                static bool host_team_picked = false;
+                static unsigned host_start_tick = 0;
+                static bool host_clicked_start = false;
+                static unsigned host_match_ticks = 0;
                 if (entered_lan_lobby && !host_started && ctrl_1090) {
                     host_started = true;
                     printf("[WWP LAN Host] Clicking Host Game (id=1090)...\n");
@@ -1060,7 +1064,7 @@ static void on_idle(WWPProcess* p) {
                     click_window_center(p, ctrl_1090, true);
                 } else if (host_started && g_idle_ticks == 415) {
                     wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
-                } else if (host_started && !ctrl_1090 && ctrl_1017) {
+                } else if (host_started && !ctrl_1090 && ctrl_1017 && !host_clicked_start) {
                     // Host has transitioned into the live multiplayer game setup lobby!
                     if (g_lan_ready_file) {
                         struct stat st;
@@ -1072,22 +1076,63 @@ static void on_idle(WWPProcess* p) {
                             fflush(stdout);
                         }
                     }
+                    if (!host_team_picked && g_idle_ticks >= 480) {
+                        host_team_picked = true;
+                        // Pick first team in Barracks listbox
+                        wwp_inject_mouse_move(p, 80, 165);
+                        wwp_inject_mouse_button(p, 0, true, 80, 165);
+                    } else if (host_team_picked && g_idle_ticks == 482) {
+                        wwp_inject_mouse_button(p, 0, false, 80, 165);
+                    } else if (host_team_picked && g_idle_ticks == 500) {
+                        // Probe clicking START while disabled (before client joins & host is ready):
+                        // Win32 WS_DISABLED filtering must block this click so the lobby stays open!
+                        wwp_inject_mouse_move(p, 602, 448);
+                        wwp_inject_mouse_button(p, 0, true, 602, 448);
+                    } else if (host_team_picked && g_idle_ticks == 502) {
+                        wwp_inject_mouse_button(p, 0, false, 602, 448);
+                    }
                     if (g_lan_done_file) {
                         struct stat st;
                         if (stat(g_lan_done_file, &st) == 0) {
-                            if (++done_wait_ticks == 40) {
+                            ++done_wait_ticks;
+                            if (done_wait_ticks == 20) {
+                                // Click Ready lightbulb on Host (~548, 448) AFTER client joined & readied up
+                                wwp_inject_mouse_move(p, 548, 448);
+                                wwp_inject_mouse_button(p, 0, true, 548, 448);
+                            } else if (done_wait_ticks == 22) {
+                                wwp_inject_mouse_button(p, 0, false, 548, 448);
+                            } else if (done_wait_ticks == 45) {
                                 save_shot("lan_host_with_client.ppm");
-                                g_lan_ok = true;
-                                p->quit_posted = true;
-                                longjmp(g_exit_jmp, 1);
+                                // Click now-enabled START checkmark (~602, 448)
+                                printf("[WWP LAN Host] Both players ready -> clicking START (602,448)...\n");
+                                fflush(stdout);
+                                wwp_inject_mouse_move(p, 602, 448);
+                                wwp_inject_mouse_button(p, 0, true, 602, 448);
+                                host_start_tick = g_idle_ticks;
+                            } else if (host_start_tick && g_idle_ticks == host_start_tick + 2) {
+                                wwp_inject_mouse_button(p, 0, false, 602, 448);
+                                host_clicked_start = true;
                             }
+                        }
+                    }
+                } else if (host_clicked_start) {
+                    if (wwp_ui_is_match_ready(p) && count_nonblack(g_last_frame, g_last_w, g_last_h) > 200000u) {
+                        if (++host_match_ticks == 25) {
+                            printf("[WWP LAN Host] LIVE LAN MATCH STARTED at tick=%u -> PASS!\n", g_idle_ticks);
+                            fflush(stdout);
+                            save_shot("lan_host_match.ppm");
+                            g_lan_ok = true;
+                            p->quit_posted = true;
+                            longjmp(g_exit_jmp, 1);
                         }
                     }
                 }
                 // Pace wall-clock slightly so real sockets can talk across processes
                 usleep(10000);
-                if (g_idle_ticks > 1600) {
-                    fprintf(stderr, "[WWP LAN Host] Timed out waiting for client\n");
+                if (g_idle_ticks > 2000) {
+                    fprintf(stderr, "[WWP LAN Host] Timed out (clicked_start=%d in_match=%d ready=%d)\n",
+                            (int)host_clicked_start, (int)wwp_is_in_match(p), (int)wwp_ui_is_match_ready(p));
+                    wwp_dump_window_tree(p);
                     g_test_ok = false;
                     longjmp(g_exit_jmp, 1);
                 }
@@ -1099,6 +1144,8 @@ static void on_idle(WWPProcess* p) {
                     host_ready = (stat(g_lan_ready_file, &st) == 0);
                 }
                 static unsigned ready_tick = 0;
+                static bool client_ready_sent = false;
+                static unsigned client_match_ticks = 0;
                 if (host_ready && entered_lan_lobby && !ready_tick) {
                     ready_tick = g_idle_ticks;
                     if (ctrl_1114) {
@@ -1135,26 +1182,45 @@ static void on_idle(WWPProcess* p) {
                         save_shot("lan_connecting.ppm");
                     }
                 }
-                if (ready_tick && !ctrl_1090 && !ctrl_1695 && ctrl_1017 && g_idle_ticks > ready_tick + 52) {
-                    // Client successfully passed CConnectDlg and entered Host's live multiplayer lobby!
-                    if (++done_wait_ticks == 80) {
+                if (ready_tick && !ctrl_1090 && !ctrl_1695 && ctrl_1017 && !client_ready_sent && g_idle_ticks > ready_tick + 52) {
+                    // Client entered Host's live multiplayer lobby: pick team 2 and click Ready lightbulb!
+                    ++done_wait_ticks;
+                    if (done_wait_ticks == 30) {
+                        wwp_inject_mouse_move(p, 80, 180);
+                        wwp_inject_mouse_button(p, 0, true, 80, 180);
+                    } else if (done_wait_ticks == 32) {
+                        wwp_inject_mouse_button(p, 0, false, 80, 180);
+                    } else if (done_wait_ticks == 50) {
+                        wwp_inject_mouse_move(p, 608, 448);
+                        wwp_inject_mouse_button(p, 0, true, 608, 448);
+                    } else if (done_wait_ticks == 52) {
+                        wwp_inject_mouse_button(p, 0, false, 608, 448);
+                    } else if (done_wait_ticks == 75) {
                         save_shot("lan_client_joined.ppm");
                         if (g_lan_done_file) {
                             FILE* df = fopen(g_lan_done_file, "wb");
-                            if (df) { fputs("CLIENT_JOINED\n", df); fclose(df); }
+                            if (df) { fputs("CLIENT_READY\n", df); fclose(df); }
                         }
-                        printf("[WWP LAN Client] Joined Host's live LAN lobby! (connect_dlg=%d) -> PASS\n",
-                               (int)saw_connect_dlg);
+                        printf("[WWP LAN Client] Team selected & Ready! Waiting for Host START...\n");
                         fflush(stdout);
-                        g_lan_ok = true;
-                        p->quit_posted = true;
-                        longjmp(g_exit_jmp, 1);
+                        client_ready_sent = true;
+                    }
+                } else if (client_ready_sent) {
+                    if (wwp_ui_is_match_ready(p) && count_nonblack(g_last_frame, g_last_w, g_last_h) > 200000u) {
+                        if (++client_match_ticks == 25) {
+                            printf("[WWP LAN Client] LIVE LAN MATCH STARTED at tick=%u -> PASS!\n", g_idle_ticks);
+                            fflush(stdout);
+                            save_shot("lan_client_match.ppm");
+                            g_lan_ok = true;
+                            p->quit_posted = true;
+                            longjmp(g_exit_jmp, 1);
+                        }
                     }
                 }
                 usleep(10000);
-                if (g_idle_ticks > 1400) {
-                    fprintf(stderr, "[WWP LAN Client] Timed out joining Host (entered=%d connect_dlg=%d join_tick=%u)\n",
-                            (int)entered_lan_lobby, (int)saw_connect_dlg, client_join_tick);
+                if (g_idle_ticks > 2000) {
+                    fprintf(stderr, "[WWP LAN Client] Timed out (ready_sent=%d in_match=%d ready=%d)\n",
+                            (int)client_ready_sent, (int)wwp_is_in_match(p), (int)wwp_ui_is_match_ready(p));
                     wwp_dump_window_tree(p);
                     g_test_ok = false;
                     longjmp(g_exit_jmp, 1);

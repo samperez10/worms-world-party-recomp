@@ -728,6 +728,240 @@ static void unix_to_filetime(time_t t, uint32_t* lo, uint32_t* hi) {
     if (hi) *hi = (uint32_t)(ft >> 32);
 }
 
+static void realtime_to_filetime(WWPProcess* p, uint32_t* lo, uint32_t* hi) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    uint64_t ft = ((uint64_t)ts.tv_sec + 11644473600ull) * 10000000ull
+                + (uint64_t)(ts.tv_nsec / 100L);
+    if (p && p->time_offset_ms) {
+        ft += p->time_offset_ms * 10000ull;
+    }
+    if (lo) *lo = (uint32_t)(ft & 0xffffffffu);
+    if (hi) *hi = (uint32_t)(ft >> 32);
+}
+
+// ---------------- Case-Insensitive Win32 INI Reader / Writer (.wam / .ini) ----------------
+static void ini_trim_span(const char* s, size_t len, const char** out_s, size_t* out_len) {
+    while (len > 0 && (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')) { s++; len--; }
+    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) len--;
+    *out_s = s;
+    *out_len = len;
+}
+
+static bool ini_eq_ci(const char* a, size_t alen, const char* b) {
+    size_t blen = strlen(b);
+    if (alen != blen) return false;
+    for (size_t i = 0; i < alen; i++) {
+        if (tolower((unsigned char)a[i]) != tolower((unsigned char)b[i])) return false;
+    }
+    return true;
+}
+
+static bool wwp_ini_read_value(WWPProcess* p, const char* file, const char* app, const char* key,
+                               char* dst, uint32_t dst_cap, uint32_t* out_len) {
+    if (out_len) *out_len = 0u;
+    if (!file || !file[0]) return false;
+    uint8_t* raw = NULL;
+    size_t sz = 0;
+    if (!wwp_vfs_read_all(p, file, &raw, &sz) || !raw) return false;
+
+    const char* cur = (const char*)raw;
+    const char* end = cur + sz;
+    char cur_sec[256] = "";
+    bool in_sec = false;
+    bool found = false;
+
+    if (!app || !key) {
+        // Enumeration mode: double-NUL terminated list of sections (app==NULL) or keys (key==NULL)
+        uint32_t pos = 0;
+        while (cur < end) {
+            const char* nl = (const char*)memchr(cur, '\n', (size_t)(end - cur));
+            size_t llen = nl ? (size_t)(nl - cur) : (size_t)(end - cur);
+            const char* ls = NULL; size_t lt = 0;
+            ini_trim_span(cur, llen, &ls, &lt);
+            cur = nl ? (nl + 1) : end;
+            if (lt == 0 || ls[0] == ';') continue;
+            if (ls[0] == '[') {
+                const char* rb = (const char*)memchr(ls + 1, ']', lt - 1);
+                if (rb) {
+                    const char* ss = NULL; size_t sl = 0;
+                    ini_trim_span(ls + 1, (size_t)(rb - (ls + 1)), &ss, &sl);
+                    if (sl >= sizeof(cur_sec)) sl = sizeof(cur_sec) - 1;
+                    memcpy(cur_sec, ss, sl); cur_sec[sl] = '\0';
+                    if (!app) {
+                        if (dst && dst_cap > 2u && pos + sl + 2u <= dst_cap) {
+                            memcpy(dst + pos, ss, sl);
+                            pos += (uint32_t)sl;
+                            dst[pos++] = '\0';
+                        }
+                        found = true;
+                    } else {
+                        in_sec = (strcasecmp(cur_sec, app) == 0);
+                    }
+                }
+            } else if (app && in_sec) {
+                const char* eq = (const char*)memchr(ls, '=', lt);
+                if (eq) {
+                    const char* ks = NULL; size_t kl = 0;
+                    ini_trim_span(ls, (size_t)(eq - ls), &ks, &kl);
+                    if (kl > 0) {
+                        if (dst && dst_cap > 2u && pos + kl + 2u <= dst_cap) {
+                            memcpy(dst + pos, ks, kl);
+                            pos += (uint32_t)kl;
+                            dst[pos++] = '\0';
+                        }
+                        found = true;
+                    }
+                }
+            }
+        }
+        if (dst && dst_cap > 0u) {
+            if (pos + 1u < dst_cap) dst[pos] = '\0';
+            if (pos + 2u <= dst_cap) dst[pos + 1u] = '\0';
+            else if (dst_cap >= 2u) { dst[dst_cap - 2u] = '\0'; dst[dst_cap - 1u] = '\0'; }
+            else dst[0] = '\0';
+        }
+        if (out_len) *out_len = pos;
+        free(raw);
+        return found;
+    }
+
+    while (cur < end) {
+        const char* nl = (const char*)memchr(cur, '\n', (size_t)(end - cur));
+        size_t llen = nl ? (size_t)(nl - cur) : (size_t)(end - cur);
+        const char* ls = NULL; size_t lt = 0;
+        ini_trim_span(cur, llen, &ls, &lt);
+        cur = nl ? (nl + 1) : end;
+        if (lt == 0 || ls[0] == ';') continue;
+        if (ls[0] == '[') {
+            const char* rb = (const char*)memchr(ls + 1, ']', lt - 1);
+            if (rb) {
+                const char* ss = NULL; size_t sl = 0;
+                ini_trim_span(ls + 1, (size_t)(rb - (ls + 1)), &ss, &sl);
+                in_sec = ini_eq_ci(ss, sl, app);
+            }
+        } else if (in_sec) {
+            const char* eq = (const char*)memchr(ls, '=', lt);
+            if (!eq) continue;
+            const char* ks = NULL; size_t kl = 0;
+            ini_trim_span(ls, (size_t)(eq - ls), &ks, &kl);
+            if (!ini_eq_ci(ks, kl, key)) continue;
+            const char* vs = NULL; size_t vl = 0;
+            ini_trim_span(eq + 1, (size_t)((ls + lt) - (eq + 1)), &vs, &vl);
+            if (vl >= 2 && ((vs[0] == '"' && vs[vl - 1] == '"') || (vs[0] == '\'' && vs[vl - 1] == '\''))) {
+                vs++; vl -= 2;
+            }
+            if (dst && dst_cap > 0u) {
+                uint32_t copy = (vl < dst_cap - 1u) ? (uint32_t)vl : (dst_cap - 1u);
+                if (copy) memcpy(dst, vs, copy);
+                dst[copy] = '\0';
+                if (out_len) *out_len = copy;
+            } else if (out_len) {
+                *out_len = (uint32_t)vl;
+            }
+            found = true;
+            break;
+        }
+    }
+    free(raw);
+    return found;
+}
+
+static bool wwp_ini_write_value(WWPProcess* p, const char* file, const char* app,
+                                const char* key, const char* val) {
+    if (!file || !file[0] || !app) return false;
+    char host_path[1024];
+    if (!wwp_resolve_path(p, file, true, host_path, sizeof(host_path))) return false;
+
+    uint8_t* raw = NULL;
+    size_t sz = 0;
+    (void)wwp_vfs_read_all(p, file, &raw, &sz);
+
+    size_t out_cap = sz + 1024u;
+    char* out = (char*)malloc(out_cap);
+    if (!out) { free(raw); return false; }
+    size_t out_len = 0;
+
+    bool in_sec = false;
+    bool sec_found = false;
+    bool key_written = false;
+
+    const char* cur = raw ? (const char*)raw : "";
+    const char* end = cur + sz;
+
+    while (cur < end) {
+        const char* nl = (const char*)memchr(cur, '\n', (size_t)(end - cur));
+        size_t full_len = nl ? (size_t)((nl + 1) - cur) : (size_t)(end - cur);
+        size_t llen = nl ? (size_t)(nl - cur) : (size_t)(end - cur);
+        const char* ls = NULL; size_t lt = 0;
+        ini_trim_span(cur, llen, &ls, &lt);
+
+        bool is_sec_hdr = (lt > 0 && ls[0] == '[' && memchr(ls + 1, ']', lt - 1) != NULL);
+        if (is_sec_hdr) {
+            if (in_sec && key && val && !key_written) {
+                size_t add = strlen(key) + strlen(val) + 4u;
+                if (out_len + add + 16u > out_cap) { out_cap = (out_len + add + 1024u) * 2u; out = (char*)realloc(out, out_cap); }
+                out_len += (size_t)snprintf(out + out_len, out_cap - out_len, "%s=%s\r\n", key, val);
+                key_written = true;
+            }
+            const char* rb = (const char*)memchr(ls + 1, ']', lt - 1);
+            const char* ss = NULL; size_t sl = 0;
+            ini_trim_span(ls + 1, (size_t)(rb - (ls + 1)), &ss, &sl);
+            in_sec = ini_eq_ci(ss, sl, app);
+            if (in_sec) {
+                sec_found = true;
+                if (!key) { cur += full_len; continue; } // deleting entire section
+            }
+        } else if (in_sec) {
+            if (!key) { cur += full_len; continue; } // deleting entire section
+            const char* eq = (lt > 0 && ls[0] != ';') ? (const char*)memchr(ls, '=', lt) : NULL;
+            if (eq) {
+                const char* ks = NULL; size_t kl = 0;
+                ini_trim_span(ls, (size_t)(eq - ls), &ks, &kl);
+                if (ini_eq_ci(ks, kl, key)) {
+                    if (val) {
+                        size_t add = strlen(key) + strlen(val) + 4u;
+                        if (out_len + add + 16u > out_cap) { out_cap = (out_len + add + 1024u) * 2u; out = (char*)realloc(out, out_cap); }
+                        out_len += (size_t)snprintf(out + out_len, out_cap - out_len, "%s=%s\r\n", key, val);
+                    }
+                    key_written = true;
+                    cur += full_len;
+                    continue;
+                }
+            }
+        }
+
+        if (out_len + full_len + 16u > out_cap) { out_cap = (out_len + full_len + 1024u) * 2u; out = (char*)realloc(out, out_cap); }
+        memcpy(out + out_len, cur, full_len);
+        out_len += full_len;
+        cur += full_len;
+    }
+
+    if (key && val && !key_written) {
+        if (out_len > 0 && out[out_len - 1] != '\n') {
+            if (out_len + 4u > out_cap) { out_cap += 64u; out = (char*)realloc(out, out_cap); }
+            out[out_len++] = '\r'; out[out_len++] = '\n';
+        }
+        size_t add = strlen(app) + strlen(key) + strlen(val) + 16u;
+        if (out_len + add > out_cap) { out_cap = out_len + add + 64u; out = (char*)realloc(out, out_cap); }
+        if (!sec_found) {
+            out_len += (size_t)snprintf(out + out_len, out_cap - out_len, "[%s]\r\n", app);
+        }
+        out_len += (size_t)snprintf(out + out_len, out_cap - out_len, "%s=%s\r\n", key, val);
+    }
+
+    FILE* fp = fopen(host_path, "wb");
+    bool ok = false;
+    if (fp) {
+        if (out_len) fwrite(out, 1, out_len, fp);
+        fclose(fp);
+        ok = true;
+    }
+    free(out);
+    free(raw);
+    return ok;
+}
+
 static bool fill_find_data(WWPProcess* p, WWPFindSlot* fs, uint32_t data_va) {
     while (fs->index < fs->count) {
         uint32_t idx = fs->index++;
@@ -1175,21 +1409,26 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
     }
     if (!strcmp(name, "QueryPerformanceCounter")) {
         uint32_t lp = wwp_arg(c, 0);
-        uint64_t us = (uint64_t)wwp_now_ms(p) * 1000ull;
+        struct timespec ts;
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t us = (uint64_t)ts.tv_sec * 1000000ull + (uint64_t)(ts.tv_nsec / 1000L)
+                    + p->time_offset_ms * 1000ull;
         if (lp) { mem_wr32(c->mem, lp, (uint32_t)us); mem_wr32(c->mem, lp + 4u, (uint32_t)(us >> 32)); }
         wwp_ret(c, 1, 1u);
         return true;
     }
     if (!strcmp(name, "GetSystemTimeAsFileTime")) {
         uint32_t lp = wwp_arg(c, 0);
-        uint32_t lo, hi; unix_to_filetime(time(NULL), &lo, &hi);
+        uint32_t lo, hi; realtime_to_filetime(p, &lo, &hi);
         if (lp) { mem_wr32(c->mem, lp, lo); mem_wr32(c->mem, lp + 4u, hi); }
         wwp_ret(c, 1, 0);
         return true;
     }
     if (!strcmp(name, "GetLocalTime")) {
         uint32_t lp = wwp_arg(c, 0);
-        time_t now = time(NULL);
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        time_t now = ts.tv_sec;
         struct tm tm_val; localtime_r(&now, &tm_val);
         if (lp) {
             mem_wr16(c->mem, lp + 0u, (uint16_t)(tm_val.tm_year + 1900));
@@ -1199,7 +1438,7 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
             mem_wr16(c->mem, lp + 8u, (uint16_t)tm_val.tm_hour);
             mem_wr16(c->mem, lp + 10u, (uint16_t)tm_val.tm_min);
             mem_wr16(c->mem, lp + 12u, (uint16_t)tm_val.tm_sec);
-            mem_wr16(c->mem, lp + 14u, 0u);
+            mem_wr16(c->mem, lp + 14u, (uint16_t)(ts.tv_nsec / 1000000L));
         }
         wwp_ret(c, 1, 0);
         return true;
@@ -1647,7 +1886,18 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
         wwp_ret(c, 5, 1u);
         return true;
     }
-    if (!strcmp(name, "GetVolumeInformationA")) { wwp_ret(c, 8, 1u); return true; }
+    if (!strcmp(name, "GetVolumeInformationA")) {
+        uint32_t vol_va = wwp_arg(c, 1), vol_sz = wwp_arg(c, 2);
+        uint32_t ser_va = wwp_arg(c, 3), max_va = wwp_arg(c, 4), flags_va = wwp_arg(c, 5);
+        uint32_t fs_va = wwp_arg(c, 6), fs_sz = wwp_arg(c, 7);
+        if (vol_va && vol_sz > 0) c->mem[vol_va] = '\0';
+        if (ser_va) mem_wr32(c->mem, ser_va, 0x12345678u);
+        if (max_va) mem_wr32(c->mem, max_va, 255u);
+        if (flags_va) mem_wr32(c->mem, flags_va, 0x00000007u); // FS_CASE_SENSITIVE | FS_CASE_IS_PRESERVED | FS_UNICODE_STORED_ON_DISK
+        if (fs_va && fs_sz > 0) snprintf((char*)(c->mem + fs_va), fs_sz, "NTFS");
+        wwp_ret(c, 8, 1u);
+        return true;
+    }
 
     // Strings, Locale & Codepage
     if (!strcmp(name, "lstrlenA")) {
@@ -1803,19 +2053,71 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
     }
     if (!strcmp(name, "FormatMessageA")) { wwp_ret(c, 7, 0u); return true; }
     if (!strcmp(name, "GetProfileIntA")) { wwp_ret(c, 3, wwp_arg(c, 2)); return true; }
-    if (!strcmp(name, "GetPrivateProfileIntA")) { wwp_ret(c, 4, wwp_arg(c, 2)); return true; }
+    if (!strcmp(name, "GetPrivateProfileIntA")) {
+        uint32_t app_va = wwp_arg(c, 0), key_va = wwp_arg(c, 1);
+        uint32_t def_val = wwp_arg(c, 2), file_va = wwp_arg(c, 3);
+        const char* app = app_va ? (const char*)(c->mem + app_va) : NULL;
+        const char* key = key_va ? (const char*)(c->mem + key_va) : NULL;
+        const char* file = file_va ? (const char*)(c->mem + file_va) : NULL;
+        char buf[128] = "";
+        uint32_t res = def_val;
+        if (app && key && file && wwp_ini_read_value(p, file, app, key, buf, sizeof(buf), NULL) && buf[0]) {
+            char* endp = NULL;
+            long v = strtol(buf, &endp, 0);
+            if (endp != buf) res = (uint32_t)(int32_t)v;
+        }
+        wwp_ret(c, 4, res);
+        return true;
+    }
     if (!strcmp(name, "GetProfileStringA") || !strcmp(name, "GetPrivateProfileStringA")) {
         bool priv = !strcmp(name, "GetPrivateProfileStringA");
+        uint32_t app_va = wwp_arg(c, 0), key_va = wwp_arg(c, 1);
         uint32_t def_va = wwp_arg(c, 2), dst = wwp_arg(c, 3), sz = wwp_arg(c, 4);
+        uint32_t file_va = priv ? wwp_arg(c, 5) : 0u;
+        const char* app = app_va ? (const char*)(c->mem + app_va) : NULL;
+        const char* key = key_va ? (const char*)(c->mem + key_va) : NULL;
         const char* def = def_va ? (const char*)(c->mem + def_va) : "";
-        if (dst && sz > 0) snprintf((char*)(c->mem + dst), sz, "%s", def);
-        wwp_ret(c, priv ? 6 : 5, (uint32_t)strlen(def));
+        const char* file = file_va ? (const char*)(c->mem + file_va) : NULL;
+        uint32_t out_len = 0;
+        if (priv && file && file[0] &&
+            wwp_ini_read_value(p, file, app, key, dst ? (char*)(c->mem + dst) : NULL, sz, &out_len)) {
+            wwp_ret(c, 6, out_len);
+            return true;
+        }
+        if (dst && sz > 0) {
+            if (!app || !key) {
+                c->mem[dst] = '\0';
+                if (sz > 1u) c->mem[dst + 1u] = '\0';
+                out_len = 0u;
+            } else {
+                const char* ds = NULL; size_t dl = 0;
+                // Win32 strips trailing spaces from lpDefault
+                size_t raw_dl = strlen(def);
+                while (raw_dl > 0 && def[raw_dl - 1] == ' ') raw_dl--;
+                ds = def; dl = raw_dl;
+                uint32_t copy = (dl < sz - 1u) ? (uint32_t)dl : (sz - 1u);
+                if (copy) memcpy(c->mem + dst, ds, copy);
+                c->mem[dst + copy] = '\0';
+                out_len = copy;
+            }
+        }
+        wwp_ret(c, priv ? 6 : 5, out_len);
         return true;
     }
     if (!strcmp(name, "WriteProfileStringA") || !strcmp(name, "WriteProfileSectionA")) {
         wwp_ret(c, !strcmp(name, "WriteProfileStringA") ? 3 : 2, 1u); return true;
     }
-    if (!strcmp(name, "WritePrivateProfileStringA")) { wwp_ret(c, 4, 1u); return true; }
+    if (!strcmp(name, "WritePrivateProfileStringA")) {
+        uint32_t app_va = wwp_arg(c, 0), key_va = wwp_arg(c, 1);
+        uint32_t val_va = wwp_arg(c, 2), file_va = wwp_arg(c, 3);
+        const char* app = app_va ? (const char*)(c->mem + app_va) : NULL;
+        const char* key = key_va ? (const char*)(c->mem + key_va) : NULL;
+        const char* val = val_va ? (const char*)(c->mem + val_va) : NULL;
+        const char* file = file_va ? (const char*)(c->mem + file_va) : NULL;
+        bool ok = (app && file) ? wwp_ini_write_value(p, file, app, key, val) : true;
+        wwp_ret(c, 4, ok ? 1u : 0u);
+        return true;
+    }
     if (!strcmp(name, "SetEnvironmentVariableA")) { wwp_ret(c, 2, 1u); return true; }
     if (!strcmp(name, "WriteConsoleA") || !strcmp(name, "WriteConsoleW")) {
         uint32_t n = wwp_arg(c, 2), w = wwp_arg(c, 3);
@@ -2421,7 +2723,23 @@ bool wwp_shell_misc_call(WWPProcess* p, const char* dll, const char* name) {
             wwp_ret(c, 1, last >= 0 ? 1u : 0u);
             return true;
         }
-        if (!strcmp(name, "PathStripToRootA")) { wwp_ret(c, 1, 1u); return true; }
+        if (!strcmp(name, "PathStripToRootA")) {
+            uint32_t s = wwp_arg(c, 0);
+            uint32_t ok = 0u;
+            if (s) {
+                char* pstr = (char*)(c->mem + s);
+                if (pstr[0] && pstr[1] == ':') {
+                    pstr[2] = '\\';
+                    pstr[3] = '\0';
+                    ok = 1u;
+                } else if (pstr[0] == '\\' || pstr[0] == '/') {
+                    pstr[1] = '\0';
+                    ok = 1u;
+                }
+            }
+            wwp_ret(c, 1, ok);
+            return true;
+        }
         if (!strcmp(name, "PathIsUNCA")) { wwp_ret(c, 1, 0u); return true; }
         if (!strcmp(name, "PathMatchSpecA")) {
             const char* f = (const char*)(c->mem + wwp_arg(c, 0));

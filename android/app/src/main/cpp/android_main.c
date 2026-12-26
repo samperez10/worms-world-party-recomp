@@ -80,18 +80,21 @@ typedef struct {
     uint32_t ev_head, ev_tail, ev_count;
     bool presented_since_idle;
 
-    // Zero-copy ping-pong framebuffer + event-driven condvar (game thread -> render thread)
+    // Zero-copy triple-buffered framebuffer + event-driven condvar (game thread -> render thread)
     pthread_mutex_t fb_lock;
     pthread_cond_t render_cond;
     uint32_t* fb_back;
     uint32_t* fb_front;
+    uint32_t* fb_upload;
     size_t fb_back_cap;
     size_t fb_front_cap;
+    size_t fb_upload_cap;
     uint32_t fb_w, fb_h;
     uint64_t fb_seq;
     uint64_t gl_uploaded_seq;
     bool render_dirty;
     bool in_match;
+    bool match_gameplay_started;
     bool ime_visible;
     bool on_main_menu;
     bool wp_open;
@@ -226,20 +229,28 @@ static uint32_t drain_events(WWPAndroidSession* s) {
     return n;
 }
 
-static bool detect_in_match(WWPProcess* p, const uint32_t* rgba, uint32_t w, uint32_t h) {
-    if (!wwp_is_in_match(p)) return false;
-    // Keep touch controls hidden during the black cake loading screen (<20% non-black pixels)
+static bool detect_in_match(WWPAndroidSession* s, WWPProcess* p,
+                            const uint32_t* rgba, uint32_t w, uint32_t h) {
+    if (!wwp_is_in_match(p)) {
+        s->match_gameplay_started = false;
+        return false;
+    }
+    // Once live gameplay is visible, stay latched for the whole match session so
+    // panning into dark sky, map borders, night themes, or caverns NEVER hides the HUD!
+    if (s->match_gameplay_started) return true;
+    if (!wwp_ui_is_match_ready(p)) return false;
+    // Wait until the black cake loading screen finishes fading into the first lit frame.
     if (rgba && w > 0 && h > 0) {
         uint32_t total = w * h;
         uint32_t step = total > 2048u ? (total / 2048u) : 1u;
         uint32_t sampled = 0, lit = 0;
         for (uint32_t i = 0; i < total; i += step) {
             sampled++;
-            uint32_t px = rgba[i];
-            if ((px & 0x00fcfcfcu) != 0u) lit++;
+            if ((rgba[i] & 0x00fcfcfcu) != 0u) lit++;
         }
         if (sampled > 0 && (lit * 100u) < (sampled * 20u)) return false;
     }
+    s->match_gameplay_started = true;
     return true;
 }
 
@@ -294,7 +305,7 @@ static void on_game_present(WWPProcess* p, const uint32_t* rgba, uint32_t w, uin
     if (!s->fb_back) return;
     memcpy(s->fb_back, rgba, bytes);
 
-    bool in_match_now = detect_in_match(p, rgba, w, h);
+    bool in_match_now = detect_in_match(s, p, rgba, w, h);
     int32_t lx = 0, ly = 0, lw = 0, lh = 0;
     bool on_mm = detect_main_menu_logo(p, in_match_now, &lx, &ly, &lw, &lh);
     WWPWeaponPanelInfo wpi;
@@ -699,7 +710,10 @@ static void* render_thread_fn(void* arg) {
             pthread_mutex_unlock(&s->fb_lock);
             break;
         }
-        if (surf == EGL_NO_SURFACE || s->paused || !s->render_dirty || !s->fb_front || s->fb_w == 0 || s->fb_h == 0) {
+        bool has_new_frame = (s->fb_seq != s->gl_uploaded_seq) && (s->fb_front != NULL);
+        bool need_reupload = (tex_w == 0 && s->fb_upload != NULL);
+        if (surf == EGL_NO_SURFACE || s->paused || !s->render_dirty ||
+            s->fb_w == 0 || s->fb_h == 0 || (!has_new_frame && !need_reupload && tex_w == 0)) {
             pthread_mutex_unlock(&s->fb_lock);
             continue;
         }
@@ -709,22 +723,34 @@ static void* render_thread_fn(void* arg) {
         int32_t wp_slide_t = s->wp_slide_t;
         int32_t wp_sx = s->wp_src_x, wp_sy = s->wp_src_y;
         int32_t wp_sw = s->wp_src_w, wp_sh = s->wp_src_h;
-        bool need_upload = (s->fb_seq != s->gl_uploaded_seq);
-        if (need_upload) {
+        uint32_t* upload_buf = NULL;
+        if (has_new_frame) {
+            uint32_t* tmp = s->fb_upload;
+            size_t tmp_cap = s->fb_upload_cap;
+            s->fb_upload = s->fb_front;
+            s->fb_upload_cap = s->fb_front_cap;
+            s->fb_front = tmp;
+            s->fb_front_cap = tmp_cap;
+            upload_buf = s->fb_upload;
+            s->gl_uploaded_seq = s->fb_seq;
+        } else if (need_reupload) {
+            upload_buf = s->fb_upload;
+        }
+        s->render_dirty = false;
+        pthread_mutex_unlock(&s->fb_lock);
+
+        if (upload_buf) {
             glBindTexture(GL_TEXTURE_2D, tex);
             if (tex_w != fw || tex_h != fh) {
                 glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (GLsizei)fw, (GLsizei)fh, 0,
-                             GL_RGBA, GL_UNSIGNED_BYTE, s->fb_front);
+                             GL_RGBA, GL_UNSIGNED_BYTE, upload_buf);
                 tex_w = fw;
                 tex_h = fh;
             } else {
                 glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)fw, (GLsizei)fh,
-                                GL_RGBA, GL_UNSIGNED_BYTE, s->fb_front);
+                                GL_RGBA, GL_UNSIGNED_BYTE, upload_buf);
             }
-            s->gl_uploaded_seq = s->fb_seq;
         }
-        s->render_dirty = false;
-        pthread_mutex_unlock(&s->fb_lock);
 
         EGLint actual_w = sw, actual_h = sh;
         eglQuerySurface(dpy, surf, EGL_WIDTH, &actual_w);
@@ -934,6 +960,7 @@ static void destroy_session_locked(JNIEnv* env) {
     }
     free(s->fb_back);
     free(s->fb_front);
+    free(s->fb_upload);
     pthread_cond_destroy(&s->render_cond);
     pthread_mutex_destroy(&s->ev_lock);
     pthread_mutex_destroy(&s->fb_lock);

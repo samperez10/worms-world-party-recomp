@@ -97,6 +97,25 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
     WWPProcess* p = (WWPProcess*)ctx;
     if (!p || ctx->module_id != 0u) return false;
 
+    // 0. CPalette::Load(path, start, end) (sub_5d8e60, __thiscall, ret 0xc):
+    //    Wraps CFile::CFile(path, 0x8000) in MSVC try/catch(CFileException*) { return false; }.
+    //    Terrain Editor probes optional palettes like graphics\water\blue.pal that do not
+    //    exist in retail assets; return false cleanly here instead of hitting RaiseException->int3.
+    if (va == 0x005d8e60u) {
+        uint32_t path_va = mem_rd32(ctx->mem, ctx->esp + 4u);
+        const char* path = (path_va >= 0x00010000u && path_va < WWP_ARENA_SIZE - 1u)
+                               ? (const char*)(ctx->mem + path_va)
+                               : NULL;
+        bool is_dir = false;
+        if (!path || !path[0] || !wwp_vfs_stat(p, path, &is_dir, NULL) || is_dir) {
+            ctx->eax = 0u;
+            (void)pop32(ctx);
+            ctx->esp += 12u;
+            return true;
+        }
+        return false;
+    }
+
     // 1. Capture active camera manager on every tick (sub_454f10)
     if (va == 0x00454f10u) {
         if (wwp_ptr_ok(ctx->ecx, 0xa0u)) {
@@ -180,6 +199,12 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
     }
 
     return false;
+}
+
+bool wwp_ui_is_match_ready(WWPProcess* p) {
+    uint32_t env = 0;
+    if (!get_in_match_session(p, NULL, &env)) return false;
+    return get_active_cam_mgr(p, env) != 0u;
 }
 
 bool wwp_ui_get_weapon_panel_info(WWPProcess* p, WWPWeaponPanelInfo* out) {

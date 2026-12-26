@@ -405,6 +405,7 @@ bool wwp_ui_dispatch_builtin_wndproc(WWPProcess* p, uint32_t va) {
             }
             if (msg == 0x0201u) {
                 p->capture_hwnd = hwnd;
+                p->builtin_drag_capture_hwnd = hwnd;
                 w->extra[14] = (uint32_t)(int32_t)cy;
                 w->extra[15] = (uint32_t)w->lb_topindex;
             }
@@ -423,6 +424,7 @@ bool wwp_ui_dispatch_builtin_wndproc(WWPProcess* p, uint32_t va) {
             res = 0u;
         } else if (w && msg == 0x0202u) {
             if (p->capture_hwnd == hwnd) p->capture_hwnd = 0;
+            if (p->builtin_drag_capture_hwnd == hwnd) p->builtin_drag_capture_hwnd = 0;
             res = 0u;
         } else if (w && msg == 0x020au) { // WM_MOUSEWHEEL
             int16_t delta = (int16_t)((wp >> 16) & 0xffffu);
@@ -478,7 +480,10 @@ bool wwp_ui_dispatch_builtin_wndproc(WWPProcess* p, uint32_t va) {
             }
             res = 1u;
         } else if (w && (msg == 0x0201u || (msg == 0x0200u && p->capture_hwnd == hwnd && (wp & 1u)))) {
-            if (msg == 0x0201u) p->capture_hwnd = hwnd;
+            if (msg == 0x0201u) {
+                p->capture_hwnd = hwnd;
+                p->builtin_drag_capture_hwnd = hwnd;
+            }
             bool vert = (w->style & 1u) != 0 || (w->h > w->w);
             int32_t coord = vert ? (int16_t)((lp >> 16) & 0xffffu) : (int16_t)(lp & 0xffffu);
             int32_t span = vert ? (w->h > 1 ? w->h : 1) : (w->w > 1 ? w->w : 1);
@@ -499,6 +504,7 @@ bool wwp_ui_dispatch_builtin_wndproc(WWPProcess* p, uint32_t va) {
             res = 0u;
         } else if (w && msg == 0x0202u) {
             if (p->capture_hwnd == hwnd) p->capture_hwnd = 0;
+            if (p->builtin_drag_capture_hwnd == hwnd) p->builtin_drag_capture_hwnd = 0;
             if (w->parent) {
                 WWPWindow* par = find_win(p, w->parent);
                 if (par) {
@@ -591,6 +597,7 @@ static uint32_t hit_test_window(WWPProcess* p, int32_t x, int32_t y) {
 static void purge_stale_mouse_msgs(WWPProcess* p) {
     if (!p) return;
     p->capture_hwnd = 0;
+    p->builtin_drag_capture_hwnd = 0;
     p->mouse_buttons = 0;
     p->key_state[0x01] = 0;
     p->key_state[0x02] = 0;
@@ -629,8 +636,29 @@ bool wwp_ui_is_point_in_edit(WWPProcess* p, int32_t x, int32_t y) {
 }
 
 void wwp_inject_mouse_button(WWPProcess* p, int button, bool down, int32_t x, int32_t y) {
+    uint32_t prev_buttons = p->mouse_buttons;
     p->mouse_x = x; p->mouse_y = y;
     wwp_ui_sync_in_match_cursor(p, x, y);
+    // On touchscreens, taps jump directly to a new control without intermediate mouse-move
+    // frames. If a frontend control (e.g. Barracks CListBox or hover-tracked button) kept
+    // SetCapture while no mouse button was held, send it an out-of-bounds hover-leave move
+    // and release capture so the very first tap reaches the newly tapped button!
+    if (down && (prev_buttons & 3u) == 0u && p->capture_hwnd && !wwp_find_worms2_hwnd(p)) {
+        WWPWindow* cw = find_win(p, p->capture_hwnd);
+        if (cw) {
+            int32_t cox = 0, coy = 0;
+            wwp_ui_get_window_origin(p, cw->hwnd, &cox, &coy);
+            if (x < cox || x >= cox + cw->w || y < coy || y >= coy + cw->h) {
+                uint32_t clp = ((uint32_t)((y - coy) & 0xffff) << 16) | (uint32_t)((x - cox) & 0xffff);
+                wwp_post_msg(p, cw->hwnd, 0x0200u, 0u, clp);
+                p->capture_hwnd = 0u;
+                p->builtin_drag_capture_hwnd = 0u;
+            }
+        } else {
+            p->capture_hwnd = 0u;
+            p->builtin_drag_capture_hwnd = 0u;
+        }
+    }
     uint32_t mk = (button == 0) ? 1u : 2u; // MK_LBUTTON=1, MK_RBUTTON=2
     if (down) p->mouse_buttons |= mk; else p->mouse_buttons &= ~mk;
     p->key_state[(button == 0) ? 0x01 : 0x02] = down ? 0x80 : 0x00;
@@ -654,6 +682,13 @@ void wwp_inject_mouse_button(WWPProcess* p, int button, bool down, int32_t x, in
     uint32_t lp = ((uint32_t)((y - oy) & 0xffff) << 16) | (uint32_t)((x - ox) & 0xffff);
     uint32_t msg = (button == 0) ? (down ? 0x0201u : 0x0202u) : (down ? 0x0204u : 0x0205u);
     wwp_post_msg(p, target, msg, p->mouse_buttons, lp);
+    // WWP's subclassed CListBox/CScrollBar controls often consume WM_LBUTTONUP without
+    // forwarding to WWP_PROC_LISTBOX/WWP_PROC_SCROLLBAR; release our built-in drag
+    // capture on button-up so the next tap (e.g. START) is never swallowed!
+    if (button == 0 && !down && p->builtin_drag_capture_hwnd) {
+        if (p->capture_hwnd == p->builtin_drag_capture_hwnd) p->capture_hwnd = 0;
+        p->builtin_drag_capture_hwnd = 0;
+    }
 }
 
 void wwp_inject_mouse_dblclk(WWPProcess* p, int button, int32_t x, int32_t y) {
@@ -870,7 +905,7 @@ static void tick_timers_and_paint(WWPProcess* p) {
             painted = true;
         }
     }
-    if (painted || p->fb_dirty) {
+    if ((painted || p->fb_dirty) && !p->in_game_d3d9) {
         wwp_present_framebuffer(p);
     }
 }
@@ -1000,6 +1035,7 @@ static void destroy_send_ncdestroy_and_free(WWPProcess* p, uint32_t hwnd) {
         }
     }
     if (p->capture_hwnd == hwnd) p->capture_hwnd = 0;
+    if (p->builtin_drag_capture_hwnd == hwnd) p->builtin_drag_capture_hwnd = 0;
     if (p->focus_hwnd == hwnd) {
         p->focus_hwnd = 0;
         if (p->ime_visible) {
@@ -1139,7 +1175,8 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
         tick_timers_and_paint(p);
 
         int match_offset = -1;
-        for (int pass = 0; pass < 2 && match_offset < 0; pass++) {
+        uint32_t empty_spins = 0;
+        for (;;) {
             for (uint32_t i = 0; i < p->msg_count; i++) {
                 WWPMsg* cand = &p->msgs[(p->msg_head + i) % WWP_MAX_MSGS];
                 bool hwnd_ok = (filter_hwnd == 0u || cand->hwnd == filter_hwnd);
@@ -1156,17 +1193,41 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
                                 (cand->msg >= filter_min && cand->msg <= filter_max);
                 if (hwnd_ok && range_ok) { match_offset = (int)i; break; }
             }
-            if (match_offset < 0 && pass == 0 && p->on_idle) {
+            if (match_offset >= 0) break;
+            if (is_peek) {
+                if (empty_spins > 0 || !p->on_idle) break;
                 // Pump host/Android input events once; for PeekMessageA, do NOT re-fire
                 // timers after on_idle() sleeps/advances time, or fast WM_TIMERs can starve
                 // MFC RunModalLoop's idle branch (ShowWindow + cloud animation)!
                 p->on_idle(p);
-                if (!is_peek) tick_timers_and_paint(p);
+                empty_spins++;
+                continue;
+            }
+            // Authentic blocking GetMessageA wait (required by CGameLaunchDlg's 1000ms timer
+            // in Deathmatch, Custom, Missions, Training, and LAN): keep pumping on_idle + timers
+            // until a real message arrives instead of fabricating a fake WM_QUIT!
+            if (p->quit_posted) {
+                wwp_post_msg(p, p->main_hwnd, 0x0012u, p->exit_code, 0);
+                continue;
+            }
+            if (p->on_idle) {
+                p->on_idle(p);
+                tick_timers_and_paint(p);
+                empty_spins++;
+                if (empty_spins > 100000u) break;
+            } else {
+                bool has_timer = false;
+                for (int i = 0; i < WWP_MAX_TIMERS; i++) {
+                    if (p->timers[i].active) { has_timer = true; break; }
+                }
+                if (!has_timer && ++empty_spins > 64u) break;
+                p->time_offset_ms += 16u;
+                tick_timers_and_paint(p);
             }
         }
         if (match_offset < 0) {
             if (is_peek) { wwp_ret(c, 5, 0u); return true; }
-            wwp_post_msg(p, p->main_hwnd, 0x0012u, 0, 0); // safety quit if no idle producer
+            wwp_post_msg(p, p->main_hwnd, 0x0012u, 0, 0); // safety quit only when truly idle with no producer
             match_offset = (int)(p->msg_count - 1u);
         }
         uint32_t idx = (p->msg_head + (uint32_t)match_offset) % WWP_MAX_MSGS;
@@ -1291,7 +1352,7 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
     if (!strcmp(name, "EndPaint")) {
         uint32_t ps = wwp_arg(c, 1);
         if (ps) wwp_gdi_release_dc(p, mem_rd32(c->mem, ps));
-        if (p->fb_dirty) wwp_present_framebuffer(p);
+        if (p->fb_dirty && !p->in_game_d3d9) wwp_present_framebuffer(p);
         wwp_ret(c, 2, 1u);
         return true;
     }
@@ -1333,7 +1394,7 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
         WWPWindow* w = find_win(p, wwp_arg(c, 0));
         if (w && w->visible) {
             paint_window_tree(p, w->hwnd);
-            if (p->fb_dirty) wwp_present_framebuffer(p);
+            if (p->fb_dirty && !p->in_game_d3d9) wwp_present_framebuffer(p);
         }
         wwp_ret(c, 1, 1u);
         return true;
@@ -1492,8 +1553,8 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
     }
     if (!strcmp(name, "GetFocus")) { wwp_ret(c, 0, p->focus_hwnd ? p->focus_hwnd : p->main_hwnd); return true; }
     if (!strcmp(name, "GetCapture")) { wwp_ret(c, 0, p->capture_hwnd); return true; }
-    if (!strcmp(name, "SetCapture")) { uint32_t prev = p->capture_hwnd; p->capture_hwnd = wwp_arg(c, 0); wwp_ret(c, 1, prev); return true; }
-    if (!strcmp(name, "ReleaseCapture")) { p->capture_hwnd = 0; wwp_ret(c, 0, 1u); return true; }
+    if (!strcmp(name, "SetCapture")) { uint32_t prev = p->capture_hwnd; p->capture_hwnd = wwp_arg(c, 0); p->builtin_drag_capture_hwnd = 0; wwp_ret(c, 1, prev); return true; }
+    if (!strcmp(name, "ReleaseCapture")) { p->capture_hwnd = 0; p->builtin_drag_capture_hwnd = 0; wwp_ret(c, 0, 1u); return true; }
     if (!strcmp(name, "GetParent")) { WWPWindow* w = find_win(p, wwp_arg(c, 0)); wwp_ret(c, 1, w ? (w->parent ? w->parent : w->owner) : 0u); return true; }
     if (!strcmp(name, "SetParent")) { WWPWindow* w = find_win(p, wwp_arg(c, 0)); uint32_t pr = w ? w->parent : 0u; if (w) w->parent = wwp_arg(c, 1); wwp_ret(c, 2, pr); return true; }
     if (!strcmp(name, "IsWindow")) { wwp_ret(c, 1, find_win(p, wwp_arg(c, 0)) ? 1u : 0u); return true; }
@@ -1786,7 +1847,39 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
     if (!strcmp(name, "GetMessagePos")) { wwp_ret(c, 0, ((uint32_t)(p->mouse_y & 0xffff) << 16) | (uint32_t)(p->mouse_x & 0xffff)); return true; }
     if (!strcmp(name, "DrawTextA") || !strcmp(name, "DrawTextExA")) { wwp_ret(c, !strcmp(name, "DrawTextA") ? 5 : 6, 14u); return true; }
     if (!strcmp(name, "MessageBeep")) { wwp_ret(c, 1, 1u); return true; }
-    if (!strcmp(name, "GetWindowPlacement") || !strcmp(name, "SetWindowPlacement")) { wwp_ret(c, 2, 1u); return true; }
+    if (!strcmp(name, "GetWindowPlacement")) {
+        WWPWindow* w = find_win(p, wwp_arg(c, 0));
+        uint32_t lp = wwp_arg(c, 1);
+        if (w && lp) {
+            mem_wr32(c->mem, lp + 0u, 44u);
+            mem_wr32(c->mem, lp + 4u, 0u);
+            mem_wr32(c->mem, lp + 8u, w->visible ? 1u : 0u); // SW_SHOWNORMAL / SW_HIDE
+            mem_wr32(c->mem, lp + 12u, 0xffffffffu);
+            mem_wr32(c->mem, lp + 16u, 0xffffffffu);
+            mem_wr32(c->mem, lp + 20u, 0xffffffffu);
+            mem_wr32(c->mem, lp + 24u, 0xffffffffu);
+            mem_wr32(c->mem, lp + 28u, (uint32_t)w->x);
+            mem_wr32(c->mem, lp + 32u, (uint32_t)w->y);
+            mem_wr32(c->mem, lp + 36u, (uint32_t)(w->x + w->w));
+            mem_wr32(c->mem, lp + 40u, (uint32_t)(w->y + w->h));
+        }
+        wwp_ret(c, 2, w ? 1u : 0u);
+        return true;
+    }
+    if (!strcmp(name, "SetWindowPlacement")) {
+        WWPWindow* w = find_win(p, wwp_arg(c, 0));
+        uint32_t lp = wwp_arg(c, 1);
+        if (w && lp) {
+            int32_t l = (int32_t)mem_rd32(c->mem, lp + 28u);
+            int32_t t = (int32_t)mem_rd32(c->mem, lp + 32u);
+            int32_t r = (int32_t)mem_rd32(c->mem, lp + 36u);
+            int32_t b = (int32_t)mem_rd32(c->mem, lp + 40u);
+            if (r > l && b > t) { w->x = l; w->y = t; w->w = r - l; w->h = b - t; }
+            w->needs_paint = true;
+        }
+        wwp_ret(c, 2, w ? 1u : 0u);
+        return true;
+    }
     if (!strcmp(name, "FlashWindow")) { wwp_ret(c, 2, 0u); return true; }
     if (!strcmp(name, "RegisterClipboardFormatA")) {
         static uint32_t next_cf = 0xc200u;

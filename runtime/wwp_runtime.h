@@ -296,6 +296,7 @@ typedef struct WWPProcess {
     uint32_t active_hwnd;
     uint32_t focus_hwnd;
     uint32_t capture_hwnd;
+    uint32_t builtin_drag_capture_hwnd;
     uint32_t cbt_hook_proc;
     int32_t mouse_x, mouse_y;
     uint32_t mouse_buttons;
@@ -399,6 +400,7 @@ void wwp_dump_window_tree(WWPProcess* p);
 bool wwp_ui_is_point_in_edit(WWPProcess* p, int32_t x, int32_t y);
 uint32_t wwp_find_worms2_hwnd(WWPProcess* p);
 bool wwp_is_in_match(WWPProcess* p);
+bool wwp_ui_is_match_ready(WWPProcess* p);
 bool wwp_ui_get_weapon_panel_info(WWPProcess* p, WWPWeaponPanelInfo* out);
 bool wwp_ui_is_esc_menu_open(WWPProcess* p);
 bool wwp_ui_get_esc_menu_rect(WWPProcess* p, int32_t* out_x, int32_t* out_y,

@@ -37,6 +37,7 @@ WWP_HOOK_VAS: set[int] = {
     0x00446F30,  # Weapon Panel pointer cursor sprite draw (Hide Cursor)
     0x00454F10,  # Camera manager tick (capture active_cam_mgr)
     0x004582C0,  # Turn / Weapon Panel manager tick (capture active_turn_mgr)
+    0x005D8E60,  # CPalette::Load (avoid uncaught CFileException on missing optional palettes)
 }
 
 

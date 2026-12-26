@@ -18,6 +18,7 @@ static bool g_playtest = false;
 static bool g_verify_saves = false;
 static bool g_test_quit = false;
 static bool g_modes_smoke = false;
+static bool g_modes_e2e = false;
 static bool g_net_loopback = false;
 static bool g_test_landgen = false;
 static bool g_lan_host = false;
@@ -40,6 +41,7 @@ static bool g_saw_confirm = false;
 static bool g_saw_quit_to_menu = false;
 static bool g_saw_clean_exit = false;
 static bool g_modes_ok = false;
+static bool g_modes_e2e_ok = false;
 static bool g_lan_ok = false;
 
 static void write_ppm(const char* path, const uint32_t* argb, uint32_t w, uint32_t h) {
@@ -64,18 +66,31 @@ static void save_shot(const char* name) {
     fflush(stdout);
 }
 
+static bool is_window_really_visible(WWPProcess* p, WWPWindow* w) {
+    for (int depth = 0; depth < 8 && w; depth++) {
+        if (!w->used || !w->visible) return false;
+        if (!w->parent) return true;
+        WWPWindow* par = NULL;
+        for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+            if (p->windows[i].used && p->windows[i].hwnd == w->parent) { par = &p->windows[i]; break; }
+        }
+        w = par;
+    }
+    return true;
+}
+
 static WWPWindow* find_visible_button(WWPProcess* p, uint32_t ctrl_id, const char* substr) {
     if (ctrl_id) {
         for (int i = WWP_MAX_WINDOWS - 1; i >= 0; i--) {
             WWPWindow* w = &p->windows[i];
-            if (w->used && w->visible && w->enabled && w->ctrl_kind == WWP_CTRL_BUTTON && w->ctrl_id == ctrl_id)
+            if (w->used && w->enabled && w->ctrl_kind == WWP_CTRL_BUTTON && w->ctrl_id == ctrl_id && is_window_really_visible(p, w))
                 return w;
         }
     }
     if (substr) {
         for (int i = WWP_MAX_WINDOWS - 1; i >= 0; i--) {
             WWPWindow* w = &p->windows[i];
-            if (w->used && w->visible && w->enabled && w->ctrl_kind == WWP_CTRL_BUTTON && strcasestr(w->text, substr))
+            if (w->used && w->enabled && w->ctrl_kind == WWP_CTRL_BUTTON && strcasestr(w->text, substr) && is_window_really_visible(p, w))
                 return w;
         }
     }
@@ -225,6 +240,462 @@ static void on_idle(WWPProcess* p) {
         } else if (g_idle_ticks >= 500) {
             fprintf(stderr, "[WWP Quit] Timed out waiting for ExitProcess\n");
             g_test_ok = false;
+            longjmp(g_exit_jmp, 1);
+        }
+        return;
+    }
+
+    if (g_modes_e2e) {
+        skip_intro_ticks(p);
+        enum {
+            E2E_CLOUDS = 0,
+            E2E_OPEN_OPTIONS,
+            E2E_OPEN_TERRAIN,
+            E2E_WAIT_TERRAIN,
+            E2E_EXIT_TERRAIN,
+            E2E_EXIT_OPTIONS,
+            E2E_OPEN_SP_FOR_DM,
+            E2E_OPEN_DM,
+            E2E_DM_PICK_TEAM,
+            E2E_DM_START,
+            E2E_DM_WAIT_MATCH,
+            E2E_DM_DARK_PAN,
+            E2E_DM_QUIT_MATCH,
+            E2E_DM_WAIT_MENU,
+            E2E_DM_BACK_TO_SP,
+            E2E_OPEN_TRAINING,
+            E2E_TRAIN_PICK,
+            E2E_TRAIN_START,
+            E2E_TRAIN_WAIT_MATCH,
+            E2E_TRAIN_QUIT_MATCH,
+            E2E_TRAIN_WAIT_MENU,
+            E2E_TRAIN_BACK_TO_SP,
+            E2E_OPEN_MISSIONS,
+            E2E_MISSION_PICK_TEAM,
+            E2E_MISSION_START,
+            E2E_MISSION_WAIT_MATCH,
+            E2E_MISSION_QUIT_MATCH,
+            E2E_MISSION_WAIT_MENU,
+            E2E_BACK_TO_MM_FOR_CUSTOM,
+            E2E_OPEN_CUSTOM,
+            E2E_CUSTOM_TEAM1,
+            E2E_CUSTOM_TEAM2,
+            E2E_CUSTOM_START,
+            E2E_CUSTOM_WAIT_MATCH,
+            E2E_CUSTOM_QUIT_MATCH,
+            E2E_CUSTOM_WAIT_MENU,
+            E2E_DONE
+        };
+        static int phase = E2E_CLOUDS;
+        static unsigned phase_start = 0;
+        static int32_t prev_cloud_x = 0;
+        static bool have_prev_cloud = false;
+        static int cloud_smooth_steps = 0;
+        static int32_t cloud_max_step = 0;
+        static bool clouds_ok = false, terrain_ok = false, dm_ok = false, dark_hud_ok = false;
+        static bool train_ok = false, mission_ok = false, custom_ok = false;
+        static uint32_t terrain_lg_base = 0;
+        static bool saved_mission_screen = false;
+        static unsigned match_lit_tick = 0;
+
+        if (g_idle_ticks > 4200) {
+            fprintf(stderr, "[WWP ModesE2E] TIMEOUT in phase=%d (in_match=%d ready=%d lg=%u)\n",
+                    phase, (int)wwp_is_in_match(p), (int)wwp_ui_is_match_ready(p), p->landgen_runs);
+            save_shot("e2e_timeout.ppm");
+            wwp_dump_window_tree(p);
+            g_modes_e2e_ok = false;
+            p->quit_posted = true;
+            longjmp(g_exit_jmp, 1);
+        }
+
+        // Release mouse button / Escape key 2 ticks after pressing
+        static bool pending_lbutton_up = false;
+        static unsigned lbutton_up_tick = 0;
+        static bool pending_esc_up = false;
+        static unsigned esc_up_tick = 0;
+        if (pending_lbutton_up && g_idle_ticks >= lbutton_up_tick) {
+            pending_lbutton_up = false;
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+            return;
+        }
+        if (pending_esc_up && g_idle_ticks >= esc_up_tick) {
+            pending_esc_up = false;
+            wwp_inject_key(p, 0x1bu, false);
+            return;
+        }
+
+        if (phase == E2E_CLOUDS) {
+            if (g_idle_ticks >= 230 && g_idle_ticks <= 275) {
+                int32_t cx = (int32_t)mem_rd32(p->cpu.mem, 0x00a470a8u);
+                if (have_prev_cloud) {
+                    int32_t d = cx - prev_cloud_x;
+                    if (d < 0) d = -d;
+                    if (d > 0 && d < 25) {
+                        cloud_smooth_steps++;
+                        if (d > cloud_max_step) cloud_max_step = d;
+                    } else if (d >= 25 && d < 300) {
+                        cloud_max_step = d;
+                    }
+                }
+                prev_cloud_x = cx;
+                have_prev_cloud = true;
+            }
+            if (g_idle_ticks == 280) {
+                g_saw_main_menu = has_main_menu_logo(p);
+                clouds_ok = (cloud_smooth_steps >= 5 && cloud_max_step >= 1 && cloud_max_step < 25);
+                printf("[WWP ModesE2E] Clouds smooth_steps=%d max_step=%dpx -> %s\n",
+                       cloud_smooth_steps, cloud_max_step, clouds_ok ? "PASS" : "FAIL");
+                fflush(stdout);
+                phase = E2E_OPEN_OPTIONS;
+                phase_start = g_idle_ticks;
+            }
+            return;
+        }
+
+        if (phase == E2E_OPEN_OPTIONS) {
+            WWPWindow* opt = find_visible_button(p, 1004u, "Config");
+            if (opt) {
+                click_window_center(p, opt, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_OPEN_TERRAIN; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_OPEN_TERRAIN && g_idle_ticks >= phase_start + 55) {
+            WWPWindow* te = find_visible_button(p, 1057u, "Terrain");
+            if (te) {
+                terrain_lg_base = p->landgen_runs;
+                click_window_center(p, te, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_WAIT_TERRAIN; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_WAIT_TERRAIN && g_idle_ticks >= phase_start + 70) {
+            terrain_ok = (p->landgen_runs >= terrain_lg_base + 5u);
+            printf("[WWP ModesE2E] Terrain Editor landgen_delta=%u -> %s\n",
+                   p->landgen_runs - terrain_lg_base, terrain_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("e2e_terrain_editor.ppm");
+            phase = E2E_EXIT_TERRAIN; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_EXIT_TERRAIN) {
+            wwp_inject_key(p, 0x1bu, true);
+            pending_esc_up = true; esc_up_tick = g_idle_ticks + 2;
+            phase = E2E_EXIT_OPTIONS; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_EXIT_OPTIONS && g_idle_ticks >= phase_start + 45) {
+            if (has_main_menu_logo(p)) {
+                phase = E2E_OPEN_SP_FOR_DM; phase_start = g_idle_ticks;
+            } else {
+                WWPWindow* back = find_visible_button(p, 1215u, NULL);
+                if (back) {
+                    click_window_center(p, back, true);
+                    pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                } else {
+                    wwp_inject_key(p, 0x1bu, true);
+                    pending_esc_up = true; esc_up_tick = g_idle_ticks + 2;
+                }
+                phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_OPEN_SP_FOR_DM && g_idle_ticks >= phase_start + 15) {
+            WWPWindow* sp = find_visible_button(p, 1000u, "SINGLE");
+            if (sp) {
+                click_window_center(p, sp, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_OPEN_DM; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_OPEN_DM && g_idle_ticks >= phase_start + 50) {
+            WWPWindow* dm = find_visible_button(p, 1350u, "DEATHMATCH");
+            if (dm) {
+                click_window_center(p, dm, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_DM_PICK_TEAM; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_DM_PICK_TEAM && g_idle_ticks >= phase_start + 60) {
+            // Pick first team in Barracks listbox
+            wwp_inject_mouse_move(p, 400, 255);
+            wwp_inject_mouse_button(p, 0, true, 400, 255);
+            pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+            phase = E2E_DM_START; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_DM_START && g_idle_ticks >= phase_start + 20) {
+            // Single tap on START must work even after Barracks hover-capture!
+            WWPWindow* st = find_visible_button(p, 1392u, "START");
+            if (st) {
+                click_window_center(p, st, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_DM_WAIT_MATCH; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_DM_WAIT_MATCH) {
+            uint32_t nb = count_nonblack(g_last_frame, g_last_w, g_last_h);
+            if (wwp_ui_is_match_ready(p) && nb > 200000u) {
+                if (!match_lit_tick) match_lit_tick = g_idle_ticks;
+                if (g_idle_ticks >= match_lit_tick + 30) {
+                    match_lit_tick = 0;
+                    dm_ok = true;
+                    printf("[WWP ModesE2E] Deathmatch live match ready at tick=%u (nb=%u) -> PASS\n", g_idle_ticks, nb);
+                    fflush(stdout);
+                    save_shot("e2e_deathmatch.ppm");
+                    // Pan far into black sky and assert match-ready latch never drops!
+                    wwp_ui_pan_camera(p, 0, -2500);
+                    phase = E2E_DM_DARK_PAN; phase_start = g_idle_ticks;
+                }
+            }
+            return;
+        }
+        if (phase == E2E_DM_DARK_PAN && g_idle_ticks >= phase_start + 15) {
+            dark_hud_ok = wwp_ui_is_match_ready(p);
+            printf("[WWP ModesE2E] Dark-sky camera pan HUD ready=%d -> %s\n",
+                   (int)dark_hud_ok, dark_hud_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            wwp_ui_quit_match_to_menu(p);
+            phase = E2E_DM_WAIT_MENU; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_DM_WAIT_MENU && !wwp_is_in_match(p) && g_idle_ticks >= phase_start + 40) {
+            phase = E2E_DM_BACK_TO_SP; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_DM_BACK_TO_SP && g_idle_ticks >= phase_start + 25) {
+            if (find_visible_button(p, 1349u, "Target")) {
+                phase = E2E_OPEN_TRAINING; phase_start = g_idle_ticks;
+            } else {
+                WWPWindow* back = find_visible_button(p, 1215u, NULL);
+                if (!back) back = find_visible_button(p, 1351u, "BACK");
+                if (!back) back = find_visible_button(p, 1u, NULL);
+                if (back) {
+                    click_window_center(p, back, true);
+                    pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                } else {
+                    wwp_inject_key(p, 0x1bu, true);
+                    pending_esc_up = true; esc_up_tick = g_idle_ticks + 2;
+                }
+                phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_OPEN_TRAINING) {
+            WWPWindow* tr = find_visible_button(p, 1349u, "Target");
+            if (tr) {
+                click_window_center(p, tr, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_TRAIN_PICK; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_TRAIN_PICK && g_idle_ticks >= phase_start + 55) {
+            wwp_inject_mouse_move(p, 100, 220);
+            wwp_inject_mouse_button(p, 0, true, 100, 220);
+            pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+            phase = E2E_TRAIN_START; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_TRAIN_START && g_idle_ticks >= phase_start + 20) {
+            WWPWindow* tb = find_visible_button(p, 1359u, "TRAIN");
+            if (tb) {
+                click_window_center(p, tb, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_TRAIN_WAIT_MATCH; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_TRAIN_WAIT_MATCH) {
+            uint32_t nb = count_nonblack(g_last_frame, g_last_w, g_last_h);
+            if (wwp_ui_is_match_ready(p) && nb > 200000u) {
+                if (!match_lit_tick) match_lit_tick = g_idle_ticks;
+                if (g_idle_ticks >= match_lit_tick + 30) {
+                    match_lit_tick = 0;
+                    train_ok = true;
+                    printf("[WWP ModesE2E] Training live match ready at tick=%u (nb=%u) -> PASS\n", g_idle_ticks, nb);
+                    fflush(stdout);
+                    save_shot("e2e_training.ppm");
+                    wwp_ui_quit_match_to_menu(p);
+                    phase = E2E_TRAIN_WAIT_MENU; phase_start = g_idle_ticks;
+                }
+            }
+            return;
+        }
+        if (phase == E2E_TRAIN_WAIT_MENU && !wwp_is_in_match(p) && g_idle_ticks >= phase_start + 40) {
+            phase = E2E_TRAIN_BACK_TO_SP; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_TRAIN_BACK_TO_SP && g_idle_ticks >= phase_start + 25) {
+            if (find_visible_button(p, 1348u, "MISSION")) {
+                phase = E2E_OPEN_MISSIONS; phase_start = g_idle_ticks;
+            } else {
+                WWPWindow* back = find_visible_button(p, 1215u, NULL);
+                if (!back) back = find_visible_button(p, 1351u, "BACK");
+                if (!back) back = find_visible_button(p, 1u, NULL);
+                if (back) {
+                    click_window_center(p, back, true);
+                    pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                } else {
+                    wwp_inject_key(p, 0x1bu, true);
+                    pending_esc_up = true; esc_up_tick = g_idle_ticks + 2;
+                }
+                phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_OPEN_MISSIONS) {
+            WWPWindow* mb = find_visible_button(p, 1348u, "MISSION");
+            if (mb) {
+                click_window_center(p, mb, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_MISSION_PICK_TEAM; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_MISSION_PICK_TEAM && g_idle_ticks >= phase_start + 55) {
+            // Click first team row ("Brucie's ...") in Missions Barracks box (640x480 logical coords)
+            wwp_inject_mouse_move(p, 120, 305);
+            wwp_inject_mouse_button(p, 0, true, 120, 305);
+            pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+            phase = E2E_MISSION_START; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_MISSION_START && g_idle_ticks >= phase_start + 35) {
+            if (!saved_mission_screen) {
+                saved_mission_screen = true;
+                save_shot("e2e_mission_screen.ppm");
+            }
+            WWPWindow* st = find_visible_button(p, 1392u, "START");
+            if (!st) st = find_visible_button(p, 1359u, NULL);
+            if (!st) st = find_visible_button(p, 0u, "START");
+            if (!st) {
+                for (int i = WWP_MAX_WINDOWS - 1; i >= 0; i--) {
+                    WWPWindow* w = &p->windows[i];
+                    if (w->used && w->visible && w->enabled && w->ctrl_kind == WWP_CTRL_BUTTON && w->x > 520 && w->y > 400) {
+                        st = w; break;
+                    }
+                }
+            }
+            if (st) {
+                click_window_center(p, st, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_MISSION_WAIT_MATCH; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_MISSION_WAIT_MATCH) {
+            uint32_t nb = count_nonblack(g_last_frame, g_last_w, g_last_h);
+            if (wwp_ui_is_match_ready(p) && nb > 200000u) {
+                if (!match_lit_tick) match_lit_tick = g_idle_ticks;
+                if (g_idle_ticks >= match_lit_tick + 30) {
+                    match_lit_tick = 0;
+                    mission_ok = true;
+                    printf("[WWP ModesE2E] Mission live match ready at tick=%u (nb=%u) -> PASS\n", g_idle_ticks, nb);
+                    fflush(stdout);
+                    save_shot("e2e_mission.ppm");
+                    wwp_ui_quit_match_to_menu(p);
+                    phase = E2E_MISSION_WAIT_MENU; phase_start = g_idle_ticks;
+                }
+            }
+            return;
+        }
+        if (phase == E2E_MISSION_WAIT_MENU && !wwp_is_in_match(p) && g_idle_ticks >= phase_start + 40) {
+            phase = E2E_BACK_TO_MM_FOR_CUSTOM; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_BACK_TO_MM_FOR_CUSTOM && g_idle_ticks >= phase_start + 30) {
+            if (has_main_menu_logo(p)) {
+                phase = E2E_OPEN_CUSTOM; phase_start = g_idle_ticks;
+            } else {
+                // Dismiss modal "Mission Failed" [OK] popup first if present!
+                WWPWindow* back = find_visible_button(p, 1u, "OK");
+                if (!back) back = find_visible_button(p, 0u, "OK");
+                if (!back) back = find_visible_button(p, 1351u, "BACK");
+                if (!back) back = find_visible_button(p, 1215u, NULL);
+                if (!back) back = find_visible_button(p, 2u, NULL);
+                if (!back) {
+                    // Bottom-left red X back button (e.g. Missions / post-mission dialog)
+                    for (int i = WWP_MAX_WINDOWS - 1; i >= 0; i--) {
+                        WWPWindow* w = &p->windows[i];
+                        if (w->used && w->enabled && w->ctrl_kind == WWP_CTRL_BUTTON && w->x < 100 && w->y > 390 && is_window_really_visible(p, w)) {
+                            back = w; break;
+                        }
+                    }
+                }
+                if (back) {
+                    click_window_center(p, back, true);
+                    pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                } else {
+                    wwp_inject_key(p, 0x1bu, true);
+                    pending_esc_up = true; esc_up_tick = g_idle_ticks + 2;
+                }
+                phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_OPEN_CUSTOM) {
+            WWPWindow* mp = find_visible_button(p, 1002u, NULL);
+            if (mp) {
+                click_window_center(p, mp, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_CUSTOM_TEAM1; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_CUSTOM_TEAM1 && g_idle_ticks >= phase_start + 55) {
+            wwp_inject_mouse_move(p, 400, 205);
+            wwp_inject_mouse_button(p, 0, true, 400, 205);
+            pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+            phase = E2E_CUSTOM_TEAM2; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_CUSTOM_TEAM2 && g_idle_ticks >= phase_start + 15) {
+            wwp_inject_mouse_move(p, 400, 223);
+            wwp_inject_mouse_button(p, 0, true, 400, 223);
+            pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+            phase = E2E_CUSTOM_START; phase_start = g_idle_ticks;
+            return;
+        }
+        if (phase == E2E_CUSTOM_START && g_idle_ticks >= phase_start + 20) {
+            WWPWindow* st = find_visible_button(p, 1000u, NULL);
+            if (st) {
+                click_window_center(p, st, true);
+                pending_lbutton_up = true; lbutton_up_tick = g_idle_ticks + 2;
+                phase = E2E_CUSTOM_WAIT_MATCH; phase_start = g_idle_ticks;
+            }
+            return;
+        }
+        if (phase == E2E_CUSTOM_WAIT_MATCH) {
+            uint32_t nb = count_nonblack(g_last_frame, g_last_w, g_last_h);
+            if (wwp_ui_is_match_ready(p) && nb > 200000u) {
+                if (!match_lit_tick) match_lit_tick = g_idle_ticks;
+                if (g_idle_ticks >= match_lit_tick + 30) {
+                    match_lit_tick = 0;
+                    custom_ok = true;
+                    printf("[WWP ModesE2E] Custom/Hotseat live match ready at tick=%u (nb=%u) -> PASS\n", g_idle_ticks, nb);
+                    fflush(stdout);
+                    save_shot("e2e_custom.ppm");
+                    wwp_ui_quit_match_to_menu(p);
+                    phase = E2E_CUSTOM_WAIT_MENU; phase_start = g_idle_ticks;
+                }
+            }
+            return;
+        }
+        if (phase == E2E_CUSTOM_WAIT_MENU && !wwp_is_in_match(p) && g_idle_ticks >= phase_start + 40) {
+            bool alive = !p->quit_posted;
+            g_modes_e2e_ok = g_saw_main_menu && clouds_ok && terrain_ok && dm_ok &&
+                             dark_hud_ok && train_ok && mission_ok && custom_ok && alive;
+            printf("[WWP ModesE2E Summary] menu=%d clouds=%d terrain=%d dm=%d dark_hud=%d train=%d mission=%d custom=%d alive=%d -> %s\n",
+                   (int)g_saw_main_menu, (int)clouds_ok, (int)terrain_ok, (int)dm_ok, (int)dark_hud_ok,
+                   (int)train_ok, (int)mission_ok, (int)custom_ok, (int)alive, g_modes_e2e_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            p->quit_posted = true;
             longjmp(g_exit_jmp, 1);
         }
         return;
@@ -1000,6 +1471,7 @@ static int run_session(const char* game_dir, const char* save_dir) {
     if (g_boot_mode) return g_saw_main_menu ? 0 : 1;
     if (g_test_quit) return (g_saw_main_menu && g_saw_clean_exit) ? 0 : 1;
     if (g_modes_smoke) return g_modes_ok ? 0 : 1;
+    if (g_modes_e2e) return g_modes_e2e_ok ? 0 : 1;
     if (g_lan_host || g_lan_client) return g_lan_ok ? 0 : 1;
     if (g_playtest) {
         bool ok = g_saw_main_menu && g_saw_match && lg_runs >= 1u && g_saw_esc && g_saw_confirm && g_saw_quit_to_menu;
@@ -1071,6 +1543,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--verify-saves") && i + 1 < argc) { g_verify_saves = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--quit") && i + 1 < argc) { g_test_quit = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--modes-smoke") && i + 1 < argc) { g_modes_smoke = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--modes-e2e") && i + 1 < argc) { g_modes_e2e = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--lan-host") && i + 1 < argc) { g_lan_host = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--lan-client") && i + 1 < argc) { g_lan_client = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--lan-e2e") && i + 1 < argc) { g_lan_e2e = true; game_dir = argv[++i]; }

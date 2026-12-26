@@ -28,8 +28,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p inputs/wwp_raw
-          gh release download assets-wwp -p "Worms World Party Remastered GOG 1.1.34.exe" -D inputs/wwp_raw
-          innoextract --silent --output-dir inputs/wwp_raw "inputs/wwp_raw/Worms World Party Remastered GOG 1.1.34.exe"
+          gh release download assets-wwp -p "*.exe" -D inputs/wwp_raw
+          innoextract --silent --output-dir inputs/wwp_raw inputs/wwp_raw/*.exe
           mv inputs/wwp_raw/app inputs/wwp
           rm -rf inputs/wwp_raw
       - name: Lift w2.exe + Landgen.exe and verify SIMD parity

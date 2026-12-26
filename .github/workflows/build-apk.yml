@@ -37,8 +37,8 @@ jobs:
           sudo apt-get install -y ccache ffmpeg ninja-build innoextract
           pip install pefile capstone
           mkdir -p inputs/wwp_raw
-          gh release download assets-wwp -p "Worms World Party Remastered GOG 1.1.34.exe" -D inputs/wwp_raw
-          innoextract --silent --output-dir inputs/wwp_raw "inputs/wwp_raw/Worms World Party Remastered GOG 1.1.34.exe"
+          gh release download assets-wwp -p "*.exe" -D inputs/wwp_raw
+          innoextract --silent --output-dir inputs/wwp_raw inputs/wwp_raw/*.exe
           mv inputs/wwp_raw/app inputs/wwp
           rm -rf inputs/wwp_raw
           python3 tools/wwp_lift.py inputs/wwp -o generated

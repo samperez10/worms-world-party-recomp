@@ -1,11 +1,14 @@
 #include "wwp_images.h"
 #include "wwp_runtime.h"
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 static jmp_buf g_exit_jmp;
 static unsigned g_idle_ticks = 0;
@@ -17,6 +20,11 @@ static bool g_test_quit = false;
 static bool g_modes_smoke = false;
 static bool g_net_loopback = false;
 static bool g_test_landgen = false;
+static bool g_lan_host = false;
+static bool g_lan_client = false;
+static bool g_lan_e2e = false;
+static const char* g_lan_ready_file = NULL;
+static const char* g_lan_done_file = NULL;
 static const char* g_out_dir = NULL;
 static uint32_t* g_last_frame = NULL;
 static uint32_t g_last_w = 0, g_last_h = 0;
@@ -32,6 +40,7 @@ static bool g_saw_confirm = false;
 static bool g_saw_quit_to_menu = false;
 static bool g_saw_clean_exit = false;
 static bool g_modes_ok = false;
+static bool g_lan_ok = false;
 
 static void write_ppm(const char* path, const uint32_t* argb, uint32_t w, uint32_t h) {
     FILE* f = fopen(path, "wb");
@@ -515,6 +524,174 @@ static void on_idle(WWPProcess* p) {
         return;
     }
 
+    if (g_lan_host || g_lan_client) {
+        skip_intro_ticks(p);
+        static bool entered_lan_lobby = false;
+        static bool host_started = false;
+        static bool client_clicked_game = false;
+        static bool saw_connect_dlg = false;
+        static unsigned client_join_tick = 0;
+        static unsigned done_wait_ticks = 0;
+
+        // Helper: find visible control by id (any kind)
+        WWPWindow* ctrl_1080 = NULL; // Nickname EDIT on DLG 140
+        WWPWindow* ctrl_1090 = NULL; // Host Game button on DLG 142
+        WWPWindow* ctrl_1088 = NULL; // Games ListBox on DLG 142
+        WWPWindow* ctrl_1695 = NULL; // Cancel button inside CConnectDlg (DLG 322)
+        WWPWindow* ctrl_1114 = NULL; // Refresh Lists button on DLG 142
+        WWPWindow* ctrl_1017 = NULL; // Game lobby start/ready/leave controls (DLG 143 / CMultiPlay)
+        for (int i = WWP_MAX_WINDOWS - 1; i >= 0; i--) {
+            WWPWindow* w = &p->windows[i];
+            if (!w->used || !w->visible) continue;
+            if (w->ctrl_id == 1080u && w->ctrl_kind == WWP_CTRL_EDIT) ctrl_1080 = w;
+            else if (w->ctrl_id == 1090u && w->ctrl_kind == WWP_CTRL_BUTTON) ctrl_1090 = w;
+            else if (w->ctrl_id == 1088u) ctrl_1088 = w;
+            else if (w->ctrl_id == 1695u) ctrl_1695 = w;
+            else if (w->ctrl_id == 1114u && w->ctrl_kind == WWP_CTRL_BUTTON) ctrl_1114 = w;
+            else if (w->ctrl_id == 1251u || w->ctrl_id == 1254u || w->ctrl_id == 1499u || w->ctrl_id == 1543u) ctrl_1017 = w;
+        }
+        if (ctrl_1695) saw_connect_dlg = true;
+
+        // 1. Main Menu -> Network (ctrl_id 1001)
+        if (g_idle_ticks == 280) {
+            WWPWindow* net_btn = find_visible_button(p, 1001u, "Network");
+            click_window_center(p, net_btn, true);
+        } else if (g_idle_ticks == 282) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 340 && ctrl_1080) {
+            // Focus nickname EDIT and type Host / Guest
+            click_window_center(p, ctrl_1080, true);
+        } else if (g_idle_ticks == 342 && ctrl_1080) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+            const char* nick = g_lan_host ? "HostP1" : "GuestP2";
+            for (int k = 0; k < 20; k++) wwp_inject_char(p, 8u);
+            for (const char* q = nick; *q; q++) wwp_inject_char(p, (uint32_t)(unsigned char)*q);
+        } else if (g_idle_ticks == 360) {
+            // Click Local Network / Wi-Fi LAN Game (ctrl_id 1050)
+            WWPWindow* lan_btn = find_visible_button(p, 1050u, NULL);
+            click_window_center(p, lan_btn, true);
+        } else if (g_idle_ticks == 362) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks >= 410) {
+            if (ctrl_1090 && !entered_lan_lobby) {
+                entered_lan_lobby = true;
+                printf("[WWP LAN %s] Entered LAN Lobby (DLG 142) at tick %u\n",
+                       g_lan_host ? "Host" : "Client", g_idle_ticks);
+                fflush(stdout);
+                if (g_lan_client) save_shot("lan_client_lobby.ppm");
+            }
+            if (g_lan_host) {
+                if (entered_lan_lobby && !host_started && ctrl_1090) {
+                    host_started = true;
+                    printf("[WWP LAN Host] Clicking Host Game (id=1090)...\n");
+                    fflush(stdout);
+                    click_window_center(p, ctrl_1090, true);
+                } else if (host_started && g_idle_ticks == 415) {
+                    wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+                } else if (host_started && !ctrl_1090 && ctrl_1017) {
+                    // Host has transitioned into the live multiplayer game setup lobby!
+                    if (g_lan_ready_file) {
+                        struct stat st;
+                        if (stat(g_lan_ready_file, &st) != 0) {
+                            save_shot("lan_host_lobby.ppm");
+                            FILE* rf = fopen(g_lan_ready_file, "wb");
+                            if (rf) { fputs("HOST_READY\n", rf); fclose(rf); }
+                            printf("[WWP LAN Host] Live Host Lobby ready! Waiting for client...\n");
+                            fflush(stdout);
+                        }
+                    }
+                    if (g_lan_done_file) {
+                        struct stat st;
+                        if (stat(g_lan_done_file, &st) == 0) {
+                            if (++done_wait_ticks == 40) {
+                                save_shot("lan_host_with_client.ppm");
+                                g_lan_ok = true;
+                                p->quit_posted = true;
+                                longjmp(g_exit_jmp, 1);
+                            }
+                        }
+                    }
+                }
+                // Pace wall-clock slightly so real sockets can talk across processes
+                usleep(10000);
+                if (g_idle_ticks > 1600) {
+                    fprintf(stderr, "[WWP LAN Host] Timed out waiting for client\n");
+                    g_test_ok = false;
+                    longjmp(g_exit_jmp, 1);
+                }
+            } else {
+                // Client: wait for Host ready file, refresh lists, then double-click game row 0 in ctrl_1088
+                bool host_ready = true;
+                if (g_lan_ready_file) {
+                    struct stat st;
+                    host_ready = (stat(g_lan_ready_file, &st) == 0);
+                }
+                static unsigned ready_tick = 0;
+                if (host_ready && entered_lan_lobby && !ready_tick) {
+                    ready_tick = g_idle_ticks;
+                    if (ctrl_1114) {
+                        printf("[WWP LAN Client] Host ready -> clicking Refresh Lists (id=1114)...\n");
+                        fflush(stdout);
+                        click_window_center(p, ctrl_1114, true);
+                    }
+                } else if (ready_tick && g_idle_ticks == ready_tick + 2) {
+                    wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+                } else if (ready_tick && !client_clicked_game && ctrl_1088 &&
+                           (g_idle_ticks == ready_tick + 50 || g_idle_ticks == ready_tick + 120 ||
+                            g_idle_ticks == ready_tick + 200)) {
+                    // Double-click first game entry in Games ListBox (ctrl_1088)
+                    extern void wwp_ui_get_window_origin(WWPProcess* p, uint32_t hwnd, int32_t* out_x, int32_t* out_y);
+                    int32_t ox = 0, oy = 0;
+                    wwp_ui_get_window_origin(p, ctrl_1088->hwnd, &ox, &oy);
+                    // Below the 17px header control (id=2008) inside ctrl_1088
+                    int32_t gx = ox + 60, gy = oy + 26;
+                    printf("[WWP LAN Client] Double-clicking discovered LAN game in ctrl_1088 at (%d,%d)...\n", gx, gy);
+                    fflush(stdout);
+                    save_shot("lan_client_discovered.ppm");
+                    wwp_inject_mouse_move(p, gx, gy);
+                    wwp_inject_mouse_button(p, 0, true, gx, gy);
+                    wwp_inject_mouse_button(p, 0, false, gx, gy);
+                    wwp_inject_mouse_dblclk(p, 0, gx, gy);
+                    wwp_inject_mouse_button(p, 0, false, gx, gy);
+                    client_join_tick = g_idle_ticks;
+                }
+                if (ctrl_1695) {
+                    if (!client_clicked_game) {
+                        client_clicked_game = true;
+                        printf("[WWP LAN Client] CConnectDlg visible! (no RunModalLoop livelock)\n");
+                        fflush(stdout);
+                        save_shot("lan_connecting.ppm");
+                    }
+                }
+                if (ready_tick && !ctrl_1090 && !ctrl_1695 && ctrl_1017 && g_idle_ticks > ready_tick + 52) {
+                    // Client successfully passed CConnectDlg and entered Host's live multiplayer lobby!
+                    if (++done_wait_ticks == 80) {
+                        save_shot("lan_client_joined.ppm");
+                        if (g_lan_done_file) {
+                            FILE* df = fopen(g_lan_done_file, "wb");
+                            if (df) { fputs("CLIENT_JOINED\n", df); fclose(df); }
+                        }
+                        printf("[WWP LAN Client] Joined Host's live LAN lobby! (connect_dlg=%d) -> PASS\n",
+                               (int)saw_connect_dlg);
+                        fflush(stdout);
+                        g_lan_ok = true;
+                        p->quit_posted = true;
+                        longjmp(g_exit_jmp, 1);
+                    }
+                }
+                usleep(10000);
+                if (g_idle_ticks > 1400) {
+                    fprintf(stderr, "[WWP LAN Client] Timed out joining Host (entered=%d connect_dlg=%d join_tick=%u)\n",
+                            (int)entered_lan_lobby, (int)saw_connect_dlg, client_join_tick);
+                    wwp_dump_window_tree(p);
+                    g_test_ok = false;
+                    longjmp(g_exit_jmp, 1);
+                }
+            }
+        }
+        return;
+    }
+
     if (g_verify_saves) {
         skip_intro_ticks(p);
         if (g_idle_ticks == 280) {
@@ -603,6 +780,102 @@ static int run_net_loopback_test(void) {
     bool ip_handled = wwp_net_call(proc, "IPHLPAPI.DLL", "GetIpAddrTable");
     bool ip_ok = ip_handled && (c->eax == 0u) && (mem_rd32(arena, tbl) == 1u) && (mem_rd32(arena, tbl + 4u) != 0u);
 
+    // Verify WSAAsyncSelect non-blocking connect() + edge-triggered FD_ACCEPT / FD_READ / FD_CLOSE!
+    // (Regression test for w2.exe RunModalLoop livelock and connect()==0 rejection.)
+    push32(c, 6u); push32(c, 1u); push32(c, 2u); push32(c, 0xdead0020u);
+    wwp_net_call(proc, "WSOCK32.dll", "socket");
+    uint32_t asrv = c->eax;
+    mem_wr16(arena, sa + 0u, 2u);
+    mem_wr16(arena, sa + 2u, 0u);
+    mem_wr32(arena, sa + 4u, 0x0100007fu);
+    push32(c, 16u); push32(c, sa); push32(c, asrv); push32(c, 0xdead0021u);
+    wwp_net_call(proc, "WSOCK32.dll", "bind");
+    mem_wr32(arena, slen, 16u);
+    push32(c, slen); push32(c, sa); push32(c, asrv); push32(c, 0xdead0022u);
+    wwp_net_call(proc, "WSOCK32.dll", "getsockname");
+    uint16_t aport = mem_rd16(arena, sa + 2u);
+    push32(c, 4u); push32(c, asrv); push32(c, 0xdead0023u);
+    wwp_net_call(proc, "WSOCK32.dll", "listen");
+    push32(c, 0x3fu); push32(c, 0x47bu); push32(c, 0x10002u); push32(c, asrv); push32(c, 0xdead0024u);
+    wwp_net_call(proc, "WSOCK32.dll", "WSAAsyncSelect");
+
+    push32(c, 6u); push32(c, 1u); push32(c, 2u); push32(c, 0xdead0025u);
+    wwp_net_call(proc, "WSOCK32.dll", "socket");
+    uint32_t acli = c->eax;
+    push32(c, 0x3fu); push32(c, 0x47bu); push32(c, 0x10002u); push32(c, acli); push32(c, 0xdead0026u);
+    wwp_net_call(proc, "WSOCK32.dll", "WSAAsyncSelect");
+
+    // Regression check: a freshly bound, unconnected TCP socket MUST NOT fire a bogus FD_CLOSE!
+    mem_wr16(arena, sa + 2u, 0u);
+    push32(c, 16u); push32(c, sa); push32(c, acli); push32(c, 0xdead0026u);
+    wwp_net_call(proc, "WSOCK32.dll", "bind");
+    proc->msg_head = proc->msg_tail = proc->msg_count = 0;
+    for (int k = 0; k < 5; k++) wwp_net_poll(proc);
+    bool no_bogus_close = (proc->msg_count == 0);
+
+    proc->msg_head = proc->msg_tail = proc->msg_count = 0;
+    mem_wr16(arena, sa + 2u, aport);
+    push32(c, 16u); push32(c, sa); push32(c, acli); push32(c, 0xdead0027u);
+    wwp_net_call(proc, "WSOCK32.dll", "connect");
+    uint32_t nb_conn_ret = c->eax;
+    push32(c, 0xdead0028u);
+    wwp_net_call(proc, "WSOCK32.dll", "WSAGetLastError");
+    uint32_t nb_conn_err = c->eax;
+    bool nb_connect_ok = no_bogus_close && (nb_conn_ret == 0xffffffffu && nb_conn_err == 10035u);
+
+    // Poll 20 times WITHOUT calling accept(): must get at most ONE FD_CONNECT and ONE FD_ACCEPT!
+    for (int k = 0; k < 20; k++) { wwp_net_poll(proc); usleep(500); }
+    int fd_conn_cnt = 0, fd_acc_cnt = 0;
+    for (uint32_t i = 0; i < proc->msg_count; i++) {
+        WWPMsg m = proc->msgs[(proc->msg_head + i) % WWP_MAX_MSGS];
+        if (m.msg == 0x47bu && m.wparam == acli && (m.lparam & 0xffffu) == 0x10u) fd_conn_cnt++;
+        if (m.msg == 0x47bu && m.wparam == asrv && (m.lparam & 0xffffu) == 0x08u) fd_acc_cnt++;
+    }
+    bool async_connect_ok = nb_connect_ok && (fd_conn_cnt == 1) && (fd_acc_cnt == 1);
+
+    push32(c, 0u); push32(c, 0u); push32(c, slen); push32(c, sa); push32(c, asrv); push32(c, 0xdead0029u);
+    wwp_net_call(proc, "WS2_32.dll", "WSAAccept");
+    uint32_t aacc = c->eax;
+    push32(c, 0x23u); push32(c, 0x47bu); push32(c, 0x10002u); push32(c, aacc); push32(c, 0xdead002au);
+    wwp_net_call(proc, "WSOCK32.dll", "WSAAsyncSelect");
+
+    // Send data from client, then poll 20 times WITHOUT recv(): FD_READ must fire ONCE (no RunModalLoop flood!)
+    proc->msg_head = proc->msg_tail = proc->msg_count = 0;
+    push32(c, 0u); push32(c, 9u); push32(c, tx); push32(c, acli); push32(c, 0xdead002bu);
+    wwp_net_call(proc, "WSOCK32.dll", "send");
+    for (int k = 0; k < 20; k++) { wwp_net_poll(proc); usleep(500); }
+    int fd_read_cnt = 0;
+    for (uint32_t i = 0; i < proc->msg_count; i++) {
+        WWPMsg m = proc->msgs[(proc->msg_head + i) % WWP_MAX_MSGS];
+        if (m.msg == 0x47bu && m.wparam == aacc && (m.lparam & 0xffffu) == 0x01u) fd_read_cnt++;
+    }
+    // Now peer closes while unread bytes are still sitting in kernel buffer: FD_CLOSE must still arrive once!
+    push32(c, 1u); push32(c, acli); push32(c, 0xdead002cu);
+    wwp_net_call(proc, "WSOCK32.dll", "shutdown");
+    for (int k = 0; k < 10; k++) { wwp_net_poll(proc); usleep(500); }
+    int fd_close_cnt = 0;
+    for (uint32_t i = 0; i < proc->msg_count; i++) {
+        WWPMsg m = proc->msgs[(proc->msg_head + i) % WWP_MAX_MSGS];
+        if (m.msg == 0x47bu && m.wparam == aacc && (m.lparam & 0xffffu) == 0x20u) fd_close_cnt++;
+    }
+    // Verify recv() re-arms FD_READ cleanly and whitespace-padded IPv4 parses in inet_addr
+    push32(c, 0u); push32(c, 4u); push32(c, rx); push32(c, aacc); push32(c, 0xdead002du);
+    wwp_net_call(proc, "WSOCK32.dll", "recv");
+    proc->msg_head = proc->msg_tail = proc->msg_count = 0;
+    wwp_net_poll(proc);
+    int fd_rearm_cnt = 0;
+    for (uint32_t i = 0; i < proc->msg_count; i++) {
+        WWPMsg m = proc->msgs[(proc->msg_head + i) % WWP_MAX_MSGS];
+        if (m.msg == 0x47bu && m.wparam == aacc && (m.lparam & 0xffffu) == 0x01u) fd_rearm_cnt++;
+    }
+    bool async_edge_ok = (fd_read_cnt == 1) && (fd_close_cnt == 1) && (fd_rearm_cnt == 1);
+
+    uint32_t ipstr = wwp_heap_alloc(proc, 32, true);
+    strcpy((char*)(arena + ipstr), "  192.168.1.42 \r\n");
+    push32(c, ipstr); push32(c, 0xdead002eu);
+    wwp_net_call(proc, "WSOCK32.dll", "inet_addr");
+    bool trim_ip_ok = (c->eax == 0x2a01a8c0u);
+
     // Verify UDP LAN discovery socket sendto/recvfrom loopback
     push32(c, 17u); push32(c, 2u); push32(c, 2u); push32(c, 0xdead000du);
     wwp_net_call(proc, "WSOCK32.dll", "socket");
@@ -630,9 +903,10 @@ static int run_net_loopback_test(void) {
     wwp_net_call(proc, "WSOCK32.dll", "recvfrom");
     bool udp_ok = (strcmp((const char*)(arena + urx), "WWP_LAN_HELLO") == 0);
 
-    bool ok = tcp_ok && sh_ok && ip_ok && udp_ok;
-    printf("[WWP NetTest] tcp=%d shutdown=%d iphlpapi=%d udp=%d -> %s\n",
-           (int)tcp_ok, (int)sh_ok, (int)ip_ok, (int)udp_ok, ok ? "PASS" : "FAIL");
+    bool ok = tcp_ok && sh_ok && ip_ok && udp_ok && async_connect_ok && async_edge_ok && trim_ip_ok;
+    printf("[WWP NetTest] tcp=%d shutdown=%d iphlpapi=%d udp=%d nb_async=%d edge_rearm=%d(r=%d,c=%d,re=%d) trim_ip=%d -> %s\n",
+           (int)tcp_ok, (int)sh_ok, (int)ip_ok, (int)udp_ok, (int)async_connect_ok,
+           (int)async_edge_ok, fd_read_cnt, fd_close_cnt, fd_rearm_cnt, (int)trim_ip_ok, ok ? "PASS" : "FAIL");
     wwp_process_destroy(proc);
     free(proc);
     munmap(arena, WWP_ARENA_SIZE);
@@ -726,6 +1000,7 @@ static int run_session(const char* game_dir, const char* save_dir) {
     if (g_boot_mode) return g_saw_main_menu ? 0 : 1;
     if (g_test_quit) return (g_saw_main_menu && g_saw_clean_exit) ? 0 : 1;
     if (g_modes_smoke) return g_modes_ok ? 0 : 1;
+    if (g_lan_host || g_lan_client) return g_lan_ok ? 0 : 1;
     if (g_playtest) {
         bool ok = g_saw_main_menu && g_saw_match && lg_runs >= 1u && g_saw_esc && g_saw_confirm && g_saw_quit_to_menu;
         printf("[WWP Playtest Summary] menu=%d match=%d landgen=%u wp=%d esc=%d confirm=%d quit_to_menu=%d audio_peak=%.4f -> %s\n",
@@ -734,6 +1009,56 @@ static int run_session(const char* game_dir, const char* save_dir) {
         return ok ? 0 : 1;
     }
     return 0;
+}
+
+static int run_lan_e2e_test(const char* self_exe, const char* game_dir) {
+    const char* tmp_root = getenv("TMPDIR");
+    if (!tmp_root || !tmp_root[0]) tmp_root = "/tmp";
+    char sync_dir[512];
+    snprintf(sync_dir, sizeof(sync_dir), "%s/wwp_lan_e2e_XXXXXX", tmp_root);
+    if (!mkdtemp(sync_dir)) { perror("mkdtemp"); return 1; }
+    char ready_file[640], done_file[640];
+    snprintf(ready_file, sizeof(ready_file), "%s/host_ready", sync_dir);
+    snprintf(done_file, sizeof(done_file), "%s/client_joined", sync_dir);
+
+    pid_t host_pid = fork();
+    if (host_pid == 0) {
+        setenv("WWP_BIND_IP", "127.0.0.1", 1);
+        setenv("WWP_BCAST_IP", "127.0.0.2", 1);
+        if (g_out_dir) {
+            execl(self_exe, self_exe, "--lan-host", game_dir, "--lan-ready", ready_file,
+                  "--lan-done", done_file, "--out-dir", g_out_dir, (char*)NULL);
+        } else {
+            execl(self_exe, self_exe, "--lan-host", game_dir, "--lan-ready", ready_file,
+                  "--lan-done", done_file, (char*)NULL);
+        }
+        _exit(127);
+    }
+
+    pid_t cli_pid = fork();
+    if (cli_pid == 0) {
+        setenv("WWP_BIND_IP", "127.0.0.2", 1);
+        setenv("WWP_BCAST_IP", "127.0.0.1", 1);
+        if (g_out_dir) {
+            execl(self_exe, self_exe, "--lan-client", game_dir, "--lan-ready", ready_file,
+                  "--lan-done", done_file, "--out-dir", g_out_dir, (char*)NULL);
+        } else {
+            execl(self_exe, self_exe, "--lan-client", game_dir, "--lan-ready", ready_file,
+                  "--lan-done", done_file, (char*)NULL);
+        }
+        _exit(127);
+    }
+
+    int host_st = 0, cli_st = 0;
+    waitpid(cli_pid, &cli_st, 0);
+    if (!WIFEXITED(cli_st) || WEXITSTATUS(cli_st) != 0) {
+        kill(host_pid, SIGTERM);
+    }
+    waitpid(host_pid, &host_st, 0);
+    bool host_ok = WIFEXITED(host_st) && WEXITSTATUS(host_st) == 0;
+    bool cli_ok = WIFEXITED(cli_st) && WEXITSTATUS(cli_st) == 0;
+    printf("[WWP LAN E2E] host=%d client=%d -> %s\n", (int)host_ok, (int)cli_ok, (host_ok && cli_ok) ? "PASS" : "FAIL");
+    return (host_ok && cli_ok) ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
@@ -746,6 +1071,11 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--verify-saves") && i + 1 < argc) { g_verify_saves = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--quit") && i + 1 < argc) { g_test_quit = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--modes-smoke") && i + 1 < argc) { g_modes_smoke = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--lan-host") && i + 1 < argc) { g_lan_host = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--lan-client") && i + 1 < argc) { g_lan_client = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--lan-e2e") && i + 1 < argc) { g_lan_e2e = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--lan-ready") && i + 1 < argc) { g_lan_ready_file = argv[++i]; }
+        else if (!strcmp(argv[i], "--lan-done") && i + 1 < argc) { g_lan_done_file = argv[++i]; }
         else if (!strcmp(argv[i], "--dump-ppm") && i + 1 < argc) { g_dump_ppm = argv[++i]; }
         else if (!strcmp(argv[i], "--out-dir") && i + 1 < argc) { g_out_dir = argv[++i]; }
         else if (!game_dir) { game_dir = argv[i]; }
@@ -753,6 +1083,7 @@ int main(int argc, char** argv) {
 
     if (g_net_loopback) return run_net_loopback_test();
     if (g_test_landgen) return run_landgen_test(game_dir);
+    if (g_lan_e2e) return run_lan_e2e_test(argv[0], game_dir);
     if (!game_dir) {
         fprintf(stderr, "Usage: wwp_host [--boot|--playtest|--verify-saves|--quit|--modes-smoke|--test-landgen|--net-loopback] <wwp_dir>\n");
         return 1;

@@ -41,8 +41,11 @@ typedef struct {
     bool listening;
     bool connecting;
     bool connected;
+    bool connect_ready_pending;
     bool eof_sent;
     bool write_ready_pending;
+    bool read_notified;
+    bool accept_notified;
     uint32_t async_hwnd;
     uint32_t async_msg;
     uint32_t async_mask;
@@ -153,7 +156,25 @@ static void write_guest_sockaddr_in(uint8_t* mem, uint32_t va, uint32_t len_va, 
     }
 }
 
+static bool net_trace_enabled(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char* v = getenv("WWP_NET_TRACE");
+        cached = (v && v[0] && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    return cached != 0;
+}
+
+static uint32_t env_ipv4(const char* var) {
+    const char* v = getenv(var);
+    if (!v || !v[0]) return 0u;
+    struct in_addr ia;
+    return (inet_pton(AF_INET, v, &ia) == 1) ? (uint32_t)ia.s_addr : 0u;
+}
+
 static uint32_t find_local_wifi_ipv4(void) {
+    uint32_t override_ip = env_ipv4("WWP_BIND_IP");
+    if (override_ip) return override_ip;
     struct ifaddrs* ifa = NULL;
     uint32_t fallback = 0u;
     uint32_t best = 0u;
@@ -179,6 +200,8 @@ static uint32_t find_local_wifi_ipv4(void) {
 }
 
 static uint32_t find_wifi_broadcast_ipv4(void) {
+    uint32_t override_bc = env_ipv4("WWP_BCAST_IP");
+    if (override_bc) return override_bc;
     struct ifaddrs* ifa = NULL;
     uint32_t fallback = 0u;
     uint32_t best = 0u;
@@ -241,13 +264,45 @@ void wwp_net_poll(WWPProcess* p) {
     for (int i = 0; i < WWP_MAX_SOCKETS; i++) {
         WWPSocket* s = &st->socks[i];
         if (!s->used || s->fd < 0 || !s->async_hwnd || !s->async_mask) continue;
+        uint32_t h = WWP_SOCK_BASE + (uint32_t)i;
+
+        // Deliver deferred FD_CONNECT for non-blocking TCP sockets whose POSIX connect()
+        // completed immediately (rc == 0 -> emulated WSAEWOULDBLOCK so w2.exe enters state 2 first).
+        if (s->connect_ready_pending) {
+            s->connect_ready_pending = false;
+            s->connecting = false;
+            s->connected = true;
+            if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] poll deferred FD_CONNECT h=0x%x hwnd=0x%x\n", (int)getpid(), h, s->async_hwnd);
+            if (s->async_mask & WWP_FD_CONNECT) {
+                wwp_post_msg(p, s->async_hwnd, s->async_msg, h, WWP_FD_CONNECT);
+            }
+            if (s->async_mask & WWP_FD_WRITE) {
+                s->write_ready_pending = false;
+                wwp_post_msg(p, s->async_hwnd, s->async_msg, h, WWP_FD_WRITE);
+            }
+            continue;
+        }
+
         short ev = 0;
         if (s->connecting) {
             ev |= POLLOUT;
         } else if (s->listening) {
-            if (s->async_mask & WWP_FD_ACCEPT) ev |= POLLIN;
-        } else {
-            if (s->async_mask & (WWP_FD_READ | WWP_FD_CLOSE)) ev |= POLLIN;
+            // Win32 WSAAsyncSelect re-enabling semantics: post FD_ACCEPT once until accept()/WSAAccept().
+            if ((s->async_mask & WWP_FD_ACCEPT) && !s->accept_notified) ev |= POLLIN;
+        } else if (s->type != SOCK_STREAM || s->connected) {
+            // CRITICAL: Never poll an unconnected, non-listening TCP socket! On Linux, poll()
+            // immediately returns POLLHUP + ENOTCONN on a freshly bound TCP socket before listen()
+            // or connect(), which would fire a bogus FD_CLOSE and cause w2.exe to closesocket() it!
+            // Win32 WSAAsyncSelect re-enabling semantics: post FD_READ once until recv()/recvfrom().
+            // If read_notified is already set, use POLLRDHUP on TCP so buffered unread bytes do not
+            // wake poll() in a livelock, while peer FIN/RST still delivers FD_CLOSE promptly.
+            if ((s->async_mask & WWP_FD_READ) && !s->read_notified) {
+                ev |= POLLIN;
+            } else if (s->type == SOCK_STREAM && (s->async_mask & WWP_FD_CLOSE) && !s->eof_sent) {
+#ifdef POLLRDHUP
+                ev |= POLLRDHUP;
+#endif
+            }
             if ((s->async_mask & WWP_FD_WRITE) && s->write_ready_pending) ev |= POLLOUT;
         }
         if (ev) {
@@ -274,6 +329,7 @@ void wwp_net_poll(WWPProcess* p) {
             getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &so_err, &slen);
             s->connecting = false;
             s->connected = (so_err == 0);
+            if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] poll FD_CONNECT h=0x%x so_err=%d\n", (int)getpid(), h, so_err);
             if (s->async_mask & WWP_FD_CONNECT) {
                 uint32_t werr = errno_to_wsa(so_err);
                 wwp_post_msg(p, s->async_hwnd, s->async_msg, h, (werr << 16) | WWP_FD_CONNECT);
@@ -286,7 +342,9 @@ void wwp_net_poll(WWPProcess* p) {
         }
 
         if (s->listening) {
-            if ((rev & POLLIN) && (s->async_mask & WWP_FD_ACCEPT)) {
+            if ((rev & POLLIN) && (s->async_mask & WWP_FD_ACCEPT) && !s->accept_notified) {
+                s->accept_notified = true;
+                if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] poll FD_ACCEPT h=0x%x\n", (int)getpid(), h);
                 wwp_post_msg(p, s->async_hwnd, s->async_msg, h, WWP_FD_ACCEPT);
             }
             continue;
@@ -297,13 +355,23 @@ void wwp_net_poll(WWPProcess* p) {
             wwp_post_msg(p, s->async_hwnd, s->async_msg, h, WWP_FD_WRITE);
         }
 
-        if (rev & (POLLIN | POLLHUP | POLLERR)) {
+        short close_ev = POLLHUP | POLLERR;
+#ifdef POLLRDHUP
+        close_ev |= POLLRDHUP;
+#endif
+        if (rev & (POLLIN | close_ev)) {
             if (s->type == SOCK_STREAM) {
                 char peek_b = 0;
                 ssize_t pr = recv(s->fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
                 if (pr > 0) {
-                    if (s->async_mask & WWP_FD_READ) {
+                    if ((s->async_mask & WWP_FD_READ) && !s->read_notified) {
+                        s->read_notified = true;
                         wwp_post_msg(p, s->async_hwnd, s->async_msg, h, WWP_FD_READ);
+                    }
+                    // If peer half-closed/reset while unread bytes remain, deliver FD_CLOSE once too.
+                    if ((rev & close_ev) && !s->eof_sent && (s->async_mask & WWP_FD_CLOSE)) {
+                        s->eof_sent = true;
+                        wwp_post_msg(p, s->async_hwnd, s->async_msg, h, WWP_FD_CLOSE);
                     }
                 } else if (pr == 0 || (pr < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) {
                     if (!s->eof_sent && (s->async_mask & WWP_FD_CLOSE)) {
@@ -313,12 +381,25 @@ void wwp_net_poll(WWPProcess* p) {
                     }
                 }
             } else {
-                if ((rev & POLLIN) && (s->async_mask & WWP_FD_READ)) {
+                if ((rev & POLLIN) && (s->async_mask & WWP_FD_READ) && !s->read_notified) {
+                    s->read_notified = true;
                     wwp_post_msg(p, s->async_hwnd, s->async_msg, h, WWP_FD_READ);
                 }
             }
         }
     }
+}
+
+static void trim_ip_str(const char* src, char* dst, size_t cap) {
+    if (!dst || cap == 0) return;
+    dst[0] = '\0';
+    if (!src) return;
+    while (*src == ' ' || *src == '\t' || *src == '\r' || *src == '\n') src++;
+    size_t len = strlen(src);
+    while (len > 0 && (src[len - 1] == ' ' || src[len - 1] == '\t' || src[len - 1] == '\r' || src[len - 1] == '\n')) len--;
+    if (len >= cap) len = cap - 1;
+    memcpy(dst, src, len);
+    dst[len] = '\0';
 }
 
 static const char* wsock_resolve_ordinal(const char* name) {
@@ -373,6 +454,10 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
     if (!strcasecmp(dll, "WSOCK32.dll") || !strcasecmp(dll, "WS2_32.dll")) {
         name = wsock_resolve_ordinal(name);
         WWPNetState* st = ensure_net(p);
+        if (net_trace_enabled() && strcmp(name, "htons") && strcmp(name, "htonl") && strcmp(name, "ntohs") && strcmp(name, "ntohl") && strcmp(name, "ioctlsocket")) {
+            fprintf(stderr, "[NET pid=%d] CALL %s(a0=0x%x, a1=0x%x, a2=0x%x)\n",
+                    (int)getpid(), name, wwp_arg(c, 0), wwp_arg(c, 1), wwp_arg(c, 2));
+        }
 
         if (!strcmp(name, "WSAStartup")) {
             uint32_t lp = wwp_arg(c, 1);
@@ -403,9 +488,10 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
         }
         if (!strcmp(name, "inet_addr")) {
             uint32_t s_va = wwp_arg(c, 0);
-            const char* str = s_va ? (const char*)(c->mem + s_va) : "";
+            char trimmed[128];
+            trim_ip_str(s_va ? (const char*)(c->mem + s_va) : "", trimmed, sizeof(trimmed));
             struct in_addr ia;
-            if (inet_pton(AF_INET, str, &ia) == 1) {
+            if (trimmed[0] && inet_pton(AF_INET, trimmed, &ia) == 1) {
                 wwp_ret(c, 1, (uint32_t)ia.s_addr);
             } else {
                 wwp_ret(c, 1, 0xffffffffu);
@@ -432,7 +518,8 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
         }
         if (!strcmp(name, "gethostbyname")) {
             uint32_t nm_va = wwp_arg(c, 0);
-            const char* nm = nm_va ? (const char*)(c->mem + nm_va) : "";
+            char nm[192];
+            trim_ip_str(nm_va ? (const char*)(c->mem + nm_va) : "", nm, sizeof(nm));
             char hname[128] = {0};
             gethostname(hname, sizeof(hname) - 1);
             if (!nm[0] || !strcasecmp(nm, "android") || !strcasecmp(nm, "localhost") ||
@@ -520,10 +607,16 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 3, 0xffffffffu); return true; }
             struct sockaddr_in sa;
             read_guest_sockaddr_in(c->mem, addr_va, &sa);
+            if (sa.sin_addr.s_addr == htonl(INADDR_ANY)) {
+                uint32_t override_ip = env_ipv4("WWP_BIND_IP");
+                if (override_ip) sa.sin_addr.s_addr = override_ip;
+            }
             if (bind(s->fd, (struct sockaddr*)&sa, sizeof(sa)) < 0) {
+                if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] bind h=0x%x ip=%s port=%u FAIL err=%d\n", (int)getpid(), wwp_arg(c, 0), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port), errno);
                 st->wsa_last_error = errno_to_wsa(errno);
                 wwp_ret(c, 3, 0xffffffffu);
             } else {
+                if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] bind h=0x%x ip=%s port=%u OK\n", (int)getpid(), wwp_arg(c, 0), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port));
                 st->wsa_last_error = 0u;
                 wwp_ret(c, 3, 0u);
             }
@@ -534,9 +627,11 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             int backlog = (int)wwp_arg(c, 1);
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 2, 0xffffffffu); return true; }
             if (listen(s->fd, backlog > 0 ? backlog : 8) < 0) {
+                if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] listen h=0x%x FAIL err=%d\n", (int)getpid(), wwp_arg(c, 0), errno);
                 st->wsa_last_error = errno_to_wsa(errno);
                 wwp_ret(c, 2, 0xffffffffu);
             } else {
+                if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] listen h=0x%x OK\n", (int)getpid(), wwp_arg(c, 0));
                 s->listening = true;
                 st->wsa_last_error = 0u;
                 wwp_ret(c, 2, 0u);
@@ -547,9 +642,11 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             WWPSocket* s = get_sock(st, wwp_arg(c, 0));
             uint32_t addr_va = wwp_arg(c, 1), addrlen_va = wwp_arg(c, 2);
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 3, WWP_INVALID_SOCKET); return true; }
+            s->accept_notified = false;
             struct sockaddr_in sa;
             socklen_t slen = sizeof(sa);
             int cfd = accept(s->fd, (struct sockaddr*)&sa, &slen);
+            if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] WSAAccept h=0x%x -> cfd=%d err=%d\n", (int)getpid(), wwp_arg(c, 0), cfd, cfd < 0 ? errno : 0);
             if (cfd < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
                 wwp_ret(c, 3, WWP_INVALID_SOCKET);
@@ -582,9 +679,11 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             uint32_t addr_va = wwp_arg(c, 1), addrlen_va = wwp_arg(c, 2);
             uint32_t cond_va = wwp_arg(c, 3), cb_data = wwp_arg(c, 4);
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 5, WWP_INVALID_SOCKET); return true; }
+            s->accept_notified = false;
             struct sockaddr_in sa;
             socklen_t slen = sizeof(sa);
             int cfd = accept(s->fd, (struct sockaddr*)&sa, &slen);
+            if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] WSAAccept h=0x%x -> cfd=%d err=%d\n", (int)getpid(), wwp_arg(c, 0), cfd, cfd < 0 ? errno : 0);
             if (cfd < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
                 wwp_ret(c, 5, WWP_INVALID_SOCKET);
@@ -640,20 +739,36 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 3, 0xffffffffu); return true; }
             struct sockaddr_in sa;
             read_guest_sockaddr_in(c->mem, addr_va, &sa);
+            s->eof_sent = false;
+            s->read_notified = false;
+            s->connect_ready_pending = false;
             int rc = connect(s->fd, (struct sockaddr*)&sa, sizeof(sa));
+            if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] connect h=0x%x ip=%s port=%u nb=%d rc=%d errno=%d\n", (int)getpid(), wwp_arg(c, 0), inet_ntoa(sa.sin_addr), ntohs(sa.sin_port), (int)s->nonblock, rc, errno);
             if (rc == 0) {
-                s->connecting = false;
-                s->connected = true;
-                if (s->async_hwnd && (s->async_mask & WWP_FD_CONNECT)) {
-                    wwp_post_msg(p, s->async_hwnd, s->async_msg, wwp_arg(c, 0), WWP_FD_CONNECT);
+                // w2.exe (0x497e7f & 0x498d51) treats connect()==0 on a non-blocking TCP socket
+                // as failure and only sets state=CONNECTING(2) on SOCKET_ERROR + WSAEWOULDBLOCK.
+                // Defer FD_CONNECT to wwp_net_poll() so w2.exe cleanly transitions 0 -> 2 -> 3.
+                if (s->nonblock && s->type == SOCK_STREAM) {
+                    s->connecting = false;
+                    s->connected = true;
+                    s->connect_ready_pending = true;
+                    st->wsa_last_error = 10035u; // WSAEWOULDBLOCK
+                    wwp_ret(c, 3, 0xffffffffu);
+                } else {
+                    s->connecting = false;
+                    s->connected = true;
+                    if (s->async_hwnd && (s->async_mask & WWP_FD_CONNECT)) {
+                        wwp_post_msg(p, s->async_hwnd, s->async_msg, wwp_arg(c, 0), WWP_FD_CONNECT);
+                    }
+                    if (s->async_hwnd && (s->async_mask & WWP_FD_WRITE)) {
+                        wwp_post_msg(p, s->async_hwnd, s->async_msg, wwp_arg(c, 0), WWP_FD_WRITE);
+                    }
+                    st->wsa_last_error = 0u;
+                    wwp_ret(c, 3, 0u);
                 }
-                if (s->async_hwnd && (s->async_mask & WWP_FD_WRITE)) {
-                    wwp_post_msg(p, s->async_hwnd, s->async_msg, wwp_arg(c, 0), WWP_FD_WRITE);
-                }
-                st->wsa_last_error = 0u;
-                wwp_ret(c, 3, 0u);
             } else if (errno == EINPROGRESS || errno == EAGAIN) {
                 s->connecting = true;
+                s->connected = false;
                 st->wsa_last_error = 10035u; // WSAEWOULDBLOCK
                 wwp_ret(c, 3, 0xffffffffu);
             } else {
@@ -759,6 +874,8 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             s->async_hwnd = hwnd;
             s->async_msg = wmsg;
             s->async_mask = lev;
+            s->read_notified = false;
+            s->accept_notified = false;
             if (lev != 0u) {
                 s->nonblock = true;
                 set_fd_nonblock(s->fd, true);
@@ -773,6 +890,7 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             uint32_t buf_va = wwp_arg(c, 1), len = wwp_arg(c, 2);
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 4, 0xffffffffu); return true; }
             ssize_t r = send(s->fd, c->mem + buf_va, len, MSG_NOSIGNAL);
+            if (net_trace_enabled()) fprintf(stderr, "[NET pid=%d] send h=0x%x len=%u -> %zd (err=%d)\n", (int)getpid(), wwp_arg(c, 0), len, r, r < 0 ? errno : 0);
             if (r < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
                 if (st->wsa_last_error == 10035u) s->write_ready_pending = true;
@@ -788,7 +906,9 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             uint32_t buf_va = wwp_arg(c, 1), len = wwp_arg(c, 2), flags = wwp_arg(c, 3);
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 4, 0xffffffffu); return true; }
             int pflags = (flags & 2u) ? MSG_PEEK : 0;
+            if (!(pflags & MSG_PEEK)) s->read_notified = false;
             ssize_t r = recv(s->fd, c->mem + buf_va, len, pflags);
+            if (net_trace_enabled() && (r > 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK))) fprintf(stderr, "[NET pid=%d] recv h=0x%x len=%u -> %zd (err=%d)\n", (int)getpid(), wwp_arg(c, 0), len, r, r < 0 ? errno : 0);
             if (r < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
                 wwp_ret(c, 4, 0xffffffffu);
@@ -804,20 +924,30 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 6, 0xffffffffu); return true; }
             struct sockaddr_in sa;
             read_guest_sockaddr_in(c->mem, to_va, &sa);
-            ssize_t r = sendto(s->fd, c->mem + buf_va, len, MSG_NOSIGNAL, (struct sockaddr*)&sa, sizeof(sa));
-            // On Android phones with mobile data + Wi-Fi or hotspot active, 255.255.255.255
-            // broadcasts can miss the Wi-Fi LAN interface; mirror onto the Wi-Fi subnet broadcast!
-            if (s->type == SOCK_DGRAM && sa.sin_addr.s_addr == htonl(INADDR_BROADCAST)) {
-                uint32_t wb = find_wifi_broadcast_ipv4();
-                if (wb) {
-                    struct sockaddr_in bsa = sa;
-                    bsa.sin_addr.s_addr = wb;
-                    ssize_t r2 = sendto(s->fd, c->mem + buf_va, len, MSG_NOSIGNAL, (struct sockaddr*)&bsa, sizeof(bsa));
-                    if (r < 0 && r2 >= 0) r = r2;
+            uint32_t env_bc = (s->type == SOCK_DGRAM && sa.sin_addr.s_addr == htonl(INADDR_BROADCAST))
+                ? env_ipv4("WWP_BCAST_IP") : 0u;
+            ssize_t r = -1;
+            if (env_bc) {
+                struct sockaddr_in bsa = sa;
+                bsa.sin_addr.s_addr = env_bc;
+                r = sendto(s->fd, c->mem + buf_va, len, MSG_NOSIGNAL, (struct sockaddr*)&bsa, sizeof(bsa));
+            } else {
+                r = sendto(s->fd, c->mem + buf_va, len, MSG_NOSIGNAL, (struct sockaddr*)&sa, sizeof(sa));
+                // On Android phones with mobile data + Wi-Fi or hotspot active, 255.255.255.255
+                // broadcasts can miss the Wi-Fi LAN interface; mirror onto the Wi-Fi subnet broadcast!
+                if (s->type == SOCK_DGRAM && sa.sin_addr.s_addr == htonl(INADDR_BROADCAST)) {
+                    uint32_t wb = find_wifi_broadcast_ipv4();
+                    if (wb) {
+                        struct sockaddr_in bsa = sa;
+                        bsa.sin_addr.s_addr = wb;
+                        ssize_t r2 = sendto(s->fd, c->mem + buf_va, len, MSG_NOSIGNAL, (struct sockaddr*)&bsa, sizeof(bsa));
+                        if (r < 0 && r2 >= 0) r = r2;
+                    }
                 }
             }
             if (r < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
+                if (st->wsa_last_error == 10035u) s->write_ready_pending = true;
                 wwp_ret(c, 6, 0xffffffffu);
             } else {
                 st->wsa_last_error = 0u;
@@ -827,11 +957,13 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
         }
         if (!strcmp(name, "recvfrom")) {
             WWPSocket* s = get_sock(st, wwp_arg(c, 0));
-            uint32_t buf_va = wwp_arg(c, 1), len = wwp_arg(c, 2), from_va = wwp_arg(c, 4), fromlen_va = wwp_arg(c, 5);
+            uint32_t buf_va = wwp_arg(c, 1), len = wwp_arg(c, 2), flags = wwp_arg(c, 3), from_va = wwp_arg(c, 4), fromlen_va = wwp_arg(c, 5);
             if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 6, 0xffffffffu); return true; }
+            int pflags = (flags & 2u) ? MSG_PEEK : 0;
+            if (!(pflags & MSG_PEEK)) s->read_notified = false;
             struct sockaddr_in sa;
             socklen_t slen = sizeof(sa);
-            ssize_t r = recvfrom(s->fd, c->mem + buf_va, len, 0, (struct sockaddr*)&sa, &slen);
+            ssize_t r = recvfrom(s->fd, c->mem + buf_va, len, pflags, (struct sockaddr*)&sa, &slen);
             if (r < 0) {
                 st->wsa_last_error = errno_to_wsa(errno);
                 wwp_ret(c, 6, 0xffffffffu);

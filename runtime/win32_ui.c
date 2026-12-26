@@ -570,8 +570,11 @@ static uint32_t hit_test_window_at(WWPProcess* p, int32_t x, int32_t y, bool use
             cur = par->parent;
         }
         if (!vis) continue;
-        // Authentic Win32: BS_GROUPBOX (BUTTON style & 0x0F == 7) returns HTTRANSPARENT!
+        // Authentic Win32: BS_GROUPBOX (BUTTON style & 0x0F == 7) and default STATIC
+        // controls without SS_NOTIFY (0x0100) return HTTRANSPARENT on WM_NCHITTEST!
+        // (WWP's CEdit creates a child STATIC overlay over every EDIT box.)
         if (w->ctrl_kind == WWP_CTRL_BUTTON && (w->style & 0x0fu) == 7u) continue;
+        if (w->ctrl_kind == WWP_CTRL_STATIC && w->wndproc == WWP_PROC_STATIC && !(w->style & 0x0100u)) continue;
         int32_t ox = 0, oy = 0;
         wwp_ui_get_window_origin(p, w->hwnd, &ox, &oy);
         if (x >= ox && x < ox + w->w && y >= oy && y < oy + w->h) {
@@ -1129,17 +1132,56 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
     if (!strcmp(name, "PeekMessageA") || !strcmp(name, "GetMessageA")) {
         bool is_peek = !strcmp(name, "PeekMessageA");
         uint32_t lp = wwp_arg(c, 0);
+        uint32_t filter_hwnd = wwp_arg(c, 1);
+        uint32_t filter_min = wwp_arg(c, 2);
+        uint32_t filter_max = wwp_arg(c, 3);
         uint32_t remove_flag = is_peek ? wwp_arg(c, 4) : 1u;
         tick_timers_and_paint(p);
-        if (p->msg_count == 0 && p->on_idle) p->on_idle(p);
-        if (p->msg_count == 0) tick_timers_and_paint(p);
-        if (p->msg_count == 0) {
+
+        int match_offset = -1;
+        for (int pass = 0; pass < 2 && match_offset < 0; pass++) {
+            for (uint32_t i = 0; i < p->msg_count; i++) {
+                WWPMsg* cand = &p->msgs[(p->msg_head + i) % WWP_MAX_MSGS];
+                bool hwnd_ok = (filter_hwnd == 0u || cand->hwnd == filter_hwnd);
+                if (!hwnd_ok && filter_hwnd != 0u && cand->hwnd != 0u) {
+                    uint32_t cur = cand->hwnd;
+                    for (int d = 0; d < 16 && cur; d++) {
+                        WWPWindow* cw = find_win(p, cur);
+                        if (!cw) break;
+                        if (cw->parent == filter_hwnd) { hwnd_ok = true; break; }
+                        cur = cw->parent;
+                    }
+                }
+                bool range_ok = (filter_min == 0u && filter_max == 0u) ||
+                                (cand->msg >= filter_min && cand->msg <= filter_max);
+                if (hwnd_ok && range_ok) { match_offset = (int)i; break; }
+            }
+            if (match_offset < 0 && pass == 0 && p->on_idle) {
+                // Pump host/Android input events once; for PeekMessageA, do NOT re-fire
+                // timers after on_idle() sleeps/advances time, or fast WM_TIMERs can starve
+                // MFC RunModalLoop's idle branch (ShowWindow + cloud animation)!
+                p->on_idle(p);
+                if (!is_peek) tick_timers_and_paint(p);
+            }
+        }
+        if (match_offset < 0) {
             if (is_peek) { wwp_ret(c, 5, 0u); return true; }
             wwp_post_msg(p, p->main_hwnd, 0x0012u, 0, 0); // safety quit if no idle producer
+            match_offset = (int)(p->msg_count - 1u);
         }
-        WWPMsg m = p->msgs[p->msg_head];
+        uint32_t idx = (p->msg_head + (uint32_t)match_offset) % WWP_MAX_MSGS;
+        WWPMsg m = p->msgs[idx];
         if (remove_flag & 1u) {
-            p->msg_head = (p->msg_head + 1u) % WWP_MAX_MSGS;
+            if (match_offset == 0) {
+                p->msg_head = (p->msg_head + 1u) % WWP_MAX_MSGS;
+            } else {
+                for (uint32_t i = (uint32_t)match_offset; i + 1u < p->msg_count; i++) {
+                    uint32_t dst = (p->msg_head + i) % WWP_MAX_MSGS;
+                    uint32_t src = (p->msg_head + i + 1u) % WWP_MAX_MSGS;
+                    p->msgs[dst] = p->msgs[src];
+                }
+                p->msg_tail = (p->msg_tail + WWP_MAX_MSGS - 1u) % WWP_MAX_MSGS;
+            }
             p->msg_count--;
         }
         if (lp) {
@@ -1275,9 +1317,11 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
             bool was_vis = w->visible;
             w->visible = (wwp_arg(c, 1) != 0);
             if (w->visible) {
+                if (w->is_dialog) p->active_hwnd = w->hwnd;
                 mark_window_and_parent_dirty(p, w, false);
             } else if (was_vis) {
                 w->btn_pressed = false;
+                if (p->active_hwnd == w->hwnd) p->active_hwnd = 0u;
                 if (w->is_dialog) purge_stale_mouse_msgs(p);
                 mark_window_and_parent_dirty(p, w, true);
             }
@@ -1427,14 +1471,24 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
         return true;
     }
     if (!strcmp(name, "GetDesktopWindow")) { wwp_ret(c, 0, 0x00000001u); return true; }
-    if (!strcmp(name, "GetActiveWindow") || !strcmp(name, "GetForegroundWindow")) { wwp_ret(c, 0, p->main_hwnd); return true; }
+    if (!strcmp(name, "GetActiveWindow") || !strcmp(name, "GetForegroundWindow")) {
+        uint32_t act = p->active_hwnd;
+        WWPWindow* aw = act ? find_win(p, act) : NULL;
+        if (!aw || !aw->visible) act = p->main_hwnd;
+        wwp_ret(c, 0, act);
+        return true;
+    }
     if (!strcmp(name, "SetFocus")) {
         uint32_t prev = p->focus_hwnd;
         update_focus_and_ime(p, wwp_arg(c, 0), false);
         wwp_ret(c, 1, prev); return true;
     }
     if (!strcmp(name, "SetActiveWindow") || !strcmp(name, "SetForegroundWindow") || !strcmp(name, "BringWindowToTop")) {
-        wwp_ret(c, 1, p->main_hwnd); return true;
+        uint32_t prev = p->active_hwnd ? p->active_hwnd : p->main_hwnd;
+        uint32_t target = wwp_arg(c, 0);
+        if (target && find_win(p, target)) p->active_hwnd = target;
+        wwp_ret(c, 1, !strcmp(name, "SetActiveWindow") ? prev : 1u);
+        return true;
     }
     if (!strcmp(name, "GetFocus")) { wwp_ret(c, 0, p->focus_hwnd ? p->focus_hwnd : p->main_hwnd); return true; }
     if (!strcmp(name, "GetCapture")) { wwp_ret(c, 0, p->capture_hwnd); return true; }
@@ -2166,17 +2220,20 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
             wwp_call_wndproc(p, dw->wndproc, hdlg, 0x0110u, 0, init_lp);
         }
         if (modal) {
-            // Pump until EndDialog or quit
+            // Pump until EndDialog or quit (avoid premature exit on momentary empty queue)
+            uint32_t empty_spins = 0;
             while (dw && dw->used && !dw->dialog_ended && !p->quit_posted) {
                 tick_timers_and_paint(p);
                 if (p->msg_count == 0 && p->on_idle) p->on_idle(p);
+                if (p->msg_count == 0) tick_timers_and_paint(p);
                 if (p->msg_count > 0) {
+                    empty_spins = 0;
                     WWPMsg m = p->msgs[p->msg_head];
                     p->msg_head = (p->msg_head + 1u) % WWP_MAX_MSGS;
                     p->msg_count--;
                     WWPWindow* mw = find_win(p, m.hwnd);
                     if (mw) wwp_call_wndproc(p, mw->wndproc, m.hwnd, m.msg, m.wparam, m.lparam);
-                } else {
+                } else if (!p->on_idle && ++empty_spins > 64u) {
                     break;
                 }
             }

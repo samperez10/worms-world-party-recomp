@@ -76,7 +76,7 @@ jobs:
           unzip -t "$apk" assets/wwp/exe/image.bin
           unzip -t "$apk" assets/wwp/landgen/image.bin
           unzip -t "$apk" assets/wwp/dir_index.txt
-          unzip -l "$apk" | grep -E "ic_wwp_(bg|fg)\.png"
+          "$tools/aapt2" dump resources "$apk" | grep -E "mipmap/ic_wwp_(bg|fg)"
           python3 - "$apk" <<'PY'
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:

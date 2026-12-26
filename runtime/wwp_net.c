@@ -500,6 +500,20 @@ bool wwp_net_call(WWPProcess* p, const char* dll, const char* name) {
             wwp_ret(c, 1, 0u);
             return true;
         }
+        if (!strcmp(name, "shutdown")) {
+            WWPSocket* s = get_sock(st, wwp_arg(c, 0));
+            int how = (int)wwp_arg(c, 1);
+            if (!s) { st->wsa_last_error = 10038u; wwp_ret(c, 2, 0xffffffffu); return true; }
+            int p_how = (how == 0) ? SHUT_RD : (how == 1 ? SHUT_WR : SHUT_RDWR);
+            if (shutdown(s->fd, p_how) < 0) {
+                st->wsa_last_error = errno_to_wsa(errno);
+                wwp_ret(c, 2, 0xffffffffu);
+            } else {
+                st->wsa_last_error = 0u;
+                wwp_ret(c, 2, 0u);
+            }
+            return true;
+        }
         if (!strcmp(name, "bind")) {
             WWPSocket* s = get_sock(st, wwp_arg(c, 0));
             uint32_t addr_va = wwp_arg(c, 1);

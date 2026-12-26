@@ -338,6 +338,7 @@ typedef struct WWPProcess {
     uint32_t resume_str_va;
     uint32_t active_cam_mgr;
     uint32_t active_turn_mgr;
+    uint32_t last_esc_state;
     void* host_userdata;
 } WWPProcess;
 
@@ -436,6 +437,7 @@ bool wwp_ole_stream_read_all(WWPProcess* p, uint32_t stream_va, uint8_t** out_bu
 
 void wwp_ui_init(WWPProcess* p);
 void wwp_gdi_init(WWPProcess* p);
+float wwp_d3d9_get_fade_amount(WWPProcess* p);
 void wwp_d3d9_destroy(WWPProcess* p);
 void wwp_gdiplus_destroy(WWPProcess* p);
 void wwp_audio_destroy(WWPProcess* p);

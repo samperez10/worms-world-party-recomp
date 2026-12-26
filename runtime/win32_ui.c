@@ -1313,6 +1313,13 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
         if (w) {
             int32_t nx = (int32_t)wwp_arg(c, 1), ny = (int32_t)wwp_arg(c, 2);
             int32_t nw = (int32_t)wwp_arg(c, 3), nh = (int32_t)wwp_arg(c, 4);
+            // MFC CenterWindow() centers popups against 1280x720 desktop metrics while WWP's
+            // frontend renders dialogs in 640x480 logical space; keep small popups centered in 640x480!
+            if (w->is_dialog && nw > 0 && nw < 580 && nh > 0 && nh < 420 &&
+                (nx + nw > 640 || ny + nh > 480)) {
+                nx = (640 - nw) / 2;
+                ny = (480 - nh) / 2;
+            }
             bool moved = (nx != w->x || ny != w->y);
             bool sized = (nw != w->w || nh != w->h);
             w->x = nx; w->y = ny; w->w = nw; w->h = nh;
@@ -1333,15 +1340,23 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
         WWPWindow* w = find_win(p, wwp_arg(c, 0));
         uint32_t flags = wwp_arg(c, 6);
         if (w) {
-            bool moved = false, sized = false, vis_changed = false;
+            int32_t old_x = w->x, old_y = w->y, old_w = w->w, old_h = w->h;
+            bool vis_changed = false;
             if (!(flags & 2u)) {
-                int32_t nx = (int32_t)wwp_arg(c, 2), ny = (int32_t)wwp_arg(c, 3);
-                if (nx != w->x || ny != w->y) { w->x = nx; w->y = ny; moved = true; }
+                w->x = (int32_t)wwp_arg(c, 2);
+                w->y = (int32_t)wwp_arg(c, 3);
             }
             if (!(flags & 1u)) {
-                int32_t nw = (int32_t)wwp_arg(c, 4), nh = (int32_t)wwp_arg(c, 5);
-                if (nw != w->w || nh != w->h) { w->w = nw; w->h = nh; sized = true; }
+                w->w = (int32_t)wwp_arg(c, 4);
+                w->h = (int32_t)wwp_arg(c, 5);
             }
+            if (w->is_dialog && w->w > 0 && w->w < 580 && w->h > 0 && w->h < 420 &&
+                (w->x + w->w > 640 || w->y + w->h > 480)) {
+                w->x = (640 - w->w) / 2;
+                w->y = (480 - w->h) / 2;
+            }
+            bool moved = (w->x != old_x || w->y != old_y);
+            bool sized = (w->w != old_w || w->h != old_h);
             if (flags & 0x40u) { if (!w->visible) vis_changed = true; w->visible = true; }
             if (flags & 0x80u) { if (w->visible) vis_changed = true; w->visible = false; }
             if (moved) {
@@ -1814,7 +1829,21 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
         wwp_ret(c, 4, found);
         return true;
     }
-    if (!strcmp(name, "MapDialogRect")) { wwp_ret(c, 2, 1u); return true; }
+    if (!strcmp(name, "MapDialogRect")) {
+        uint32_t r = wwp_arg(c, 1);
+        if (r) {
+            int32_t l = (int32_t)mem_rd32(c->mem, r + 0u);
+            int32_t t = (int32_t)mem_rd32(c->mem, r + 4u);
+            int32_t ri = (int32_t)mem_rd32(c->mem, r + 8u);
+            int32_t b = (int32_t)mem_rd32(c->mem, r + 12u);
+            mem_wr32(c->mem, r + 0u, (uint32_t)((l * 6 + (l >= 0 ? 2 : -2)) / 4));
+            mem_wr32(c->mem, r + 4u, (uint32_t)((t * 13 + (t >= 0 ? 4 : -4)) / 8));
+            mem_wr32(c->mem, r + 8u, (uint32_t)((ri * 6 + (ri >= 0 ? 2 : -2)) / 4));
+            mem_wr32(c->mem, r + 12u, (uint32_t)((b * 13 + (b >= 0 ? 4 : -4)) / 8));
+        }
+        wwp_ret(c, 2, 1u);
+        return true;
+    }
     if (!strcmp(name, "IsDialogMessageA")) {
         uint32_t hdlg = wwp_arg(c, 0), lpmsg = wwp_arg(c, 1);
         WWPWindow* dw = find_win(p, hdlg);
@@ -2048,15 +2077,22 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
             while (mem_rd16(c->mem, off)) off += 2u;
             off += 2u;
         }
-        if (dcx > 0 && dcy > 0 && dcx < 600 && dcy < 440 && dx == 0 && dy == 0) {
-            dx = (int16_t)((640 - dcx) / 2);
-            dy = (int16_t)((480 - dcy) / 2);
+        // Convert dialog units (DLUs) to pixels matching Windows 96 DPI MS Sans Serif 8pt (baseX=6, baseY=13)
+        int32_t dlu_bx = (style & 0x40u) ? 6 : 8;
+        int32_t dlu_by = (style & 0x40u) ? 13 : 16;
+        int32_t px_dx  = (dx  * dlu_bx + (dx  >= 0 ? 2 : -2)) / 4;
+        int32_t px_dy  = (dy  * dlu_by + (dy  >= 0 ? 4 : -4)) / 8;
+        int32_t px_dcx = (dcx * dlu_bx + (dcx >= 0 ? 2 : -2)) / 4;
+        int32_t px_dcy = (dcy * dlu_by + (dcy >= 0 ? 4 : -4)) / 8;
+        if (px_dcx > 0 && px_dcy > 0 && px_dcx < 600 && px_dcy < 440 && px_dx == 0 && px_dy == 0) {
+            px_dx = (640 - px_dcx) / 2;
+            px_dy = (480 - px_dcy) / 2;
         }
         printf("[WWP Dialog] Creating %s dialog (id=%u, %dx%d @ %d,%d, controls=%u, title='%s')\n",
-               modal ? "modal" : "modeless", tmpl_arg < 0x10000u ? tmpl_arg : 0u, dcx, dcy, dx, dy, cdit, dlg_title);
+               modal ? "modal" : "modeless", tmpl_arg < 0x10000u ? tmpl_arg : 0u, px_dcx, px_dcy, px_dx, px_dy, cdit, dlg_title);
         fflush(stdout);
 
-        uint32_t hdlg = create_window_internal(p, "#32770", dlg_title, style, exstyle, dx, dy, dcx, dcy, parent, 0, init_lp, true, dlgproc);
+        uint32_t hdlg = create_window_internal(p, "#32770", dlg_title, style, exstyle, px_dx, px_dy, px_dcx, px_dcy, parent, 0, init_lp, true, dlgproc);
         // Instantiate all child controls
         for (uint16_t i = 0; i < cdit; i++) {
             off = (off + 3u) & ~3u;
@@ -2117,7 +2153,11 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
             }
             uint16_t extra_sz = mem_rd16(c->mem, off);
             off += 2u + extra_sz;
-            create_window_internal(p, ccls, ctxt, cstyle, cex, cx, cy, cw, ch, hdlg, cid, 0, false, 0);
+            int32_t px_cx = (cx * dlu_bx + (cx >= 0 ? 2 : -2)) / 4;
+            int32_t px_cy = (cy * dlu_by + (cy >= 0 ? 4 : -4)) / 8;
+            int32_t px_cw = (cw * dlu_bx + (cw >= 0 ? 2 : -2)) / 4;
+            int32_t px_ch = (ch * dlu_by + (ch >= 0 ? 4 : -4)) / 8;
+            create_window_internal(p, ccls, ctxt, cstyle, cex, px_cx, px_cy, px_cw, px_ch, hdlg, cid, 0, false, 0);
         }
 
         // Send WM_INITDIALOG (0x0110)

@@ -114,6 +114,12 @@ void wwp_d3d9_destroy(WWPProcess* p) {
     p->d3d9_state = NULL;
 }
 
+float wwp_d3d9_get_fade_amount(WWPProcess* p) {
+    if (!p || !p->d3d9_state) return 0.0f;
+    WWPD3D9State* st = (WWPD3D9State*)p->d3d9_state;
+    return st->fade_amount;
+}
+
 static void d3d9_resize_fb(WWPProcess* p, uint32_t w, uint32_t h) {
     if (w < 320u || h < 200u || w > 4096u || h > 4096u) return;
     if (p->fb_width == w && p->fb_height == h && p->fb_rgba) return;
@@ -294,7 +300,7 @@ static void d3d9_draw_quad(WWPProcess* p, WWPD3D9State* st, uint32_t prim_type, 
     bool blend = st->alpha_blend && tex->has_alpha;
 
     // Fast path: 1:1 unscaled opaque A8R8G8B8/X8R8G8B8 blit with no fade
-    if (!do_fade && !blend && tex->bpp == 4u &&
+    if (!do_fade && !blend && !st->alpha_test && tex->bpp == 4u &&
         (uint32_t)(x1 - x0) == tex->width && (uint32_t)(y1 - y0) == tex->height &&
         fabsf(min_u) < 0.01f && fabsf(max_u - 1.0f) < 0.01f &&
         fabsf(min_v) < 0.01f && fabsf(max_v - 1.0f) < 0.01f) {
@@ -305,6 +311,109 @@ static void d3d9_draw_quad(WWPProcess* p, WWPD3D9State* st, uint32_t prim_type, 
             int32_t count = cx1 - cx0;
             const uint32_t* src = (const uint32_t*)(p->cpu.mem + src_va);
             for (int32_t i = 0; i < count; i++) dst[i] = src[i] | 0xff000000u;
+        }
+        p->fb_dirty = true;
+        return;
+    }
+
+    // Fast path for 32-bit textures (all HD frontend pages, moving clouds, Fade.fx, & cursor):
+    // Fixed-point 16.16 UV stepping, direct scanline pointers, and integer shift blending.
+    if (tex->bpp == 4u) {
+        int32_t tw_max = (int32_t)tex->width - 1;
+        int32_t th_max = (int32_t)tex->height - 1;
+        double u_per_px = (double)du * (double)tex->width * (double)inv_w;
+        double v_per_px = (double)dv * (double)tex->height * (double)inv_h;
+        int64_t u_step = (int64_t)(u_per_px * 65536.0);
+        int64_t u_row_start = (int64_t)((((double)min_u + ((double)(cx0 - x0) + 0.5) * (double)inv_w * (double)du) * (double)tex->width) * 65536.0);
+        int64_t v_cur = (int64_t)((((double)min_v + ((double)(cy0 - y0) + 0.5) * (double)inv_h * (double)dv) * (double)tex->height) * 65536.0);
+        int64_t v_step = (int64_t)(v_per_px * 65536.0);
+
+        uint32_t fa_i = do_fade ? (uint32_t)(fa * 256.0f + 0.5f) : 0u;
+        if (fa_i > 256u) fa_i = 256u;
+        uint32_t inv_fa_i = 256u - fa_i;
+        uint32_t fr_i = do_fade ? (uint32_t)(st->fade_color[0] * 255.0f * (float)fa_i + 0.5f) : 0u;
+        uint32_t fg_i = do_fade ? (uint32_t)(st->fade_color[1] * 255.0f * (float)fa_i + 0.5f) : 0u;
+        uint32_t fb_i = do_fade ? (uint32_t)(st->fade_color[2] * 255.0f * (float)fa_i + 0.5f) : 0u;
+        bool has_a = tex->has_alpha;
+        bool atest = st->alpha_test;
+        uint32_t aref = st->alpha_ref;
+        const uint8_t* tex_base = p->cpu.mem + tex->bits_va;
+
+        if (!blend && !atest && !do_fade) {
+            for (int32_t y = cy0; y < cy1; y++, v_cur += v_step) {
+                int32_t ty = (int32_t)(v_cur >> 16);
+                if (ty < 0) ty = 0; else if (ty > th_max) ty = th_max;
+                const uint32_t* srow = (const uint32_t*)(tex_base + (size_t)ty * tex->pitch);
+                uint32_t* drow = p->fb_rgba + (size_t)y * p->fb_width;
+                int64_t u_cur = u_row_start;
+                for (int32_t x = cx0; x < cx1; x++, u_cur += u_step) {
+                    int32_t tx = (int32_t)(u_cur >> 16);
+                    if (tx < 0) tx = 0; else if (tx > tw_max) tx = tw_max;
+                    drow[x] = srow[tx] | 0xff000000u;
+                }
+            }
+        } else if (!blend && !atest && do_fade) {
+            for (int32_t y = cy0; y < cy1; y++, v_cur += v_step) {
+                int32_t ty = (int32_t)(v_cur >> 16);
+                if (ty < 0) ty = 0; else if (ty > th_max) ty = th_max;
+                const uint32_t* srow = (const uint32_t*)(tex_base + (size_t)ty * tex->pitch);
+                uint32_t* drow = p->fb_rgba + (size_t)y * p->fb_width;
+                int64_t u_cur = u_row_start;
+                for (int32_t x = cx0; x < cx1; x++, u_cur += u_step) {
+                    int32_t tx = (int32_t)(u_cur >> 16);
+                    if (tx < 0) tx = 0; else if (tx > tw_max) tx = tw_max;
+                    uint32_t px = srow[tx];
+                    uint32_t r = (((px >> 16) & 0xffu) * inv_fa_i + fr_i) >> 8;
+                    uint32_t g = (((px >> 8) & 0xffu) * inv_fa_i + fg_i) >> 8;
+                    uint32_t b = ((px & 0xffu) * inv_fa_i + fb_i) >> 8;
+                    if (r > 255u) r = 255u;
+                    if (g > 255u) g = 255u;
+                    if (b > 255u) b = 255u;
+                    drow[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+                }
+            }
+        } else {
+            for (int32_t y = cy0; y < cy1; y++, v_cur += v_step) {
+                int32_t ty = (int32_t)(v_cur >> 16);
+                if (ty < 0) ty = 0; else if (ty > th_max) ty = th_max;
+                const uint32_t* srow = (const uint32_t*)(tex_base + (size_t)ty * tex->pitch);
+                uint32_t* drow = p->fb_rgba + (size_t)y * p->fb_width;
+                int64_t u_cur = u_row_start;
+                for (int32_t x = cx0; x < cx1; x++, u_cur += u_step) {
+                    int32_t tx = (int32_t)(u_cur >> 16);
+                    if (tx < 0) tx = 0; else if (tx > tw_max) tx = tw_max;
+                    uint32_t px = srow[tx];
+                    uint32_t a = has_a ? (px >> 24) : 255u;
+                    if (a == 0u && (blend || atest)) continue;
+                    if (atest && a <= aref) continue;
+                    if (a == 255u && !do_fade) {
+                        drow[x] = px | 0xff000000u;
+                        continue;
+                    }
+                    uint32_t r = (px >> 16) & 0xffu;
+                    uint32_t g = (px >> 8) & 0xffu;
+                    uint32_t b = px & 0xffu;
+                    if (do_fade) {
+                        r = (r * inv_fa_i + fr_i) >> 8;
+                        g = (g * inv_fa_i + fg_i) >> 8;
+                        b = (b * inv_fa_i + fb_i) >> 8;
+                        if (r > 255u) r = 255u;
+                        if (g > 255u) g = 255u;
+                        if (b > 255u) b = 255u;
+                    }
+                    if (blend && a < 255u) {
+                        uint32_t dp = drow[x];
+                        uint32_t ia = 255u - a;
+                        uint32_t a1 = a + (a >> 7);
+                        uint32_t ia1 = 256u - a1;
+                        r = (r * a1 + ((dp >> 16) & 0xffu) * ia1) >> 8;
+                        g = (g * a1 + ((dp >> 8) & 0xffu) * ia1) >> 8;
+                        b = (b * a1 + (dp & 0xffu) * ia1) >> 8;
+                        (void)ia;
+                    }
+                    drow[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+                }
+            }
         }
         p->fb_dirty = true;
         return;

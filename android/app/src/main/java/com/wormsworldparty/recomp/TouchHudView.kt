@@ -280,16 +280,16 @@ class TouchHudView(
 
         if (!inMatch || !hudEnabled || escMenuOpen) return
 
-        // Crisp metallic bezel + Aim/Walk compass pips framing the bottom-left RadialGamePad
-        if (!joyRect.isEmpty) {
-            drawJoystickBezel(canvas)
-        }
-
-        // While the bottom-right weapon panel is open, auto-hide ALL 4 right orbs so every weapon
-        // slot is 100% unobstructed, and show one clean close orb at the top-right corner!
+        // While the bottom-right weapon panel is open, auto-hide BOTH the joystick bezel/pips
+        // AND all right orbs so every weapon slot and the turn timer are 100% unobstructed!
         if (weaponPanelOpen) {
             drawCloseWeaponOrb(canvas)
             return
+        }
+
+        // Crisp metallic bezel + Aim/Walk compass pips framing the bottom-left RadialGamePad
+        if (!joyRect.isEmpty) {
+            drawJoystickBezel(canvas)
         }
 
         var animateFireCharge = false

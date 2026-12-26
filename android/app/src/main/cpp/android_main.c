@@ -62,6 +62,13 @@ typedef struct {
     char last_error[256];
     jobject asset_mgr_global;
     AAssetManager* asset_mgr;
+    JavaVM* jvm;
+    jobject activity_global;
+    jmethodID mid_on_mm_vis;
+    JNIEnv* game_env;
+    bool last_notified_mm;
+    int64_t last_present_ns;
+    uint32_t idle_spins;
 
     uint8_t* arena;
     WWPProcess proc;
@@ -236,17 +243,42 @@ static bool detect_in_match(WWPProcess* p, const uint32_t* rgba, uint32_t w, uin
     return true;
 }
 
+static int64_t now_monotonic_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
 static bool detect_main_menu_logo(WWPProcess* p, bool in_match,
                                   int32_t* lx, int32_t* ly, int32_t* lw, int32_t* lh) {
     if (in_match) return false;
+    // Hide credits & ANDROID stamp on the exact first frame Fade.fx begins fading out!
+    if (wwp_d3d9_get_fade_amount(p) > 0.02f) return false;
+    uint32_t mm_parent = 0u;
+    int mm_parent_idx = -1;
     for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
         WWPWindow* w = &p->windows[i];
         if (w->used && w->visible && w->ctrl_id == 1753u && w->w >= 200 && w->h >= 70) {
             *lx = w->x; *ly = w->y; *lw = w->w; *lh = w->h;
-            return true;
+            mm_parent = w->parent;
+            break;
         }
     }
-    return false;
+    if (!mm_parent) return false;
+    for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+        if (p->windows[i].used && p->windows[i].hwnd == mm_parent) {
+            mm_parent_idx = i;
+            break;
+        }
+    }
+    // If a popup/sub-dialog (e.g. Quit X confirm dialog) is visible on top of Main Menu, hide immediately
+    for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+        WWPWindow* w = &p->windows[i];
+        if (w->used && w->visible && w->is_dialog && w->hwnd != mm_parent && i > mm_parent_idx) {
+            return false;
+        }
+    }
+    return true;
 }
 
 static void on_game_present(WWPProcess* p, const uint32_t* rgba, uint32_t w, uint32_t h) {
@@ -310,7 +342,21 @@ static void on_game_present(WWPProcess* p, const uint32_t* rgba, uint32_t w, uin
     pthread_cond_signal(&s->render_cond);
     pthread_mutex_unlock(&s->fb_lock);
 
+    // Push Main Menu visibility transitions directly to MainActivity on the exact frame (zero 60ms poll lag!)
+    if (on_mm != s->last_notified_mm) {
+        s->last_notified_mm = on_mm;
+        if (s->game_env && s->activity_global && s->mid_on_mm_vis) {
+            (*s->game_env)->CallVoidMethod(s->game_env, s->activity_global, s->mid_on_mm_vis,
+                                           on_mm ? JNI_TRUE : JNI_FALSE);
+            if ((*s->game_env)->ExceptionCheck(s->game_env)) {
+                (*s->game_env)->ExceptionClear(s->game_env);
+            }
+        }
+    }
+
+    s->last_present_ns = now_monotonic_ns();
     s->presented_since_idle = true;
+    s->idle_spins = 0;
 }
 
 static void on_game_ime(WWPProcess* p, bool show, const char* text) {
@@ -343,10 +389,27 @@ static void on_game_idle(WWPProcess* p) {
     if (handled == 0) {
         if (s->presented_since_idle) {
             s->presented_since_idle = false;
-            usleep(s->in_match ? 1000 : 2500);
+            s->idle_spins = 0;
+            // Presentation-paced 60 FPS frame deadline: avoid stacking fixed sleeps while
+            // keeping moving clouds and gameplay running at a silky-smooth 60 Hz!
+            int64_t elapsed_us = (now_monotonic_ns() - s->last_present_ns) / 1000LL;
+            int64_t budget_us = s->in_match ? 12000LL : 14500LL;
+            if (elapsed_us < budget_us) {
+                int64_t sleep_us = budget_us - elapsed_us;
+                if (sleep_us > 6000LL) sleep_us = 6000LL;
+                if (sleep_us >= 250LL) usleep((useconds_t)sleep_us);
+            }
         } else {
-            usleep(s->in_match ? 1500 : 5000);
+            // Never stall while dialogs / frontend pages are loading (zero X Quit / navigation lag!)
+            s->idle_spins++;
+            if (s->idle_spins > 64u) {
+                usleep(s->in_match ? 1000u : 2000u);
+            } else if (s->idle_spins > 16u) {
+                usleep(400u);
+            }
         }
+    } else {
+        s->idle_spins = 0;
     }
 }
 
@@ -367,6 +430,10 @@ static bool load_asset_into(AAssetManager* mgr, const char* path, uint8_t* dst, 
 static void* game_thread_fn(void* arg) {
     WWPAndroidSession* s = (WWPAndroidSession*)arg;
     LOGI("Game thread starting (save_dir=%s)", s->save_dir);
+    bool attached_jni = false;
+    if (s->jvm && (*s->jvm)->AttachCurrentThread(s->jvm, &s->game_env, NULL) == JNI_OK) {
+        attached_jni = true;
+    }
 
     s->arena = (uint8_t*)mmap(NULL, WWP_ARENA_SIZE, PROT_READ | PROT_WRITE,
                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -424,6 +491,10 @@ static void* game_thread_fn(void* arg) {
     munmap(s->arena, WWP_ARENA_SIZE);
     s->arena = NULL;
     s->quit_requested = true;
+    if (attached_jni && s->jvm) {
+        s->game_env = NULL;
+        (*s->jvm)->DetachCurrentThread(s->jvm);
+    }
     signal_render(s, true);
     return NULL;
 }
@@ -447,22 +518,54 @@ static const char* kFragSrc =
     "  gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n"
     "}\n";
 
+// Edge-directed pixel-art upscaler (Scale2x/EPX-style diagonal smoothing + razor-sharp grid & fonts)
 static const char* kSharpFragSrc =
-    "precision mediump float;\n"
+    "precision highp float;\n"
     "uniform sampler2D u_tex;\n"
     "uniform vec2 u_tex_size;\n"
     "uniform vec2 u_scale;\n"
     "uniform vec4 u_uv_bounds;\n"
     "varying vec2 v_uv;\n"
-    "void main() {\n"
-    "  vec2 texel = v_uv * u_tex_size - 0.5;\n"
-    "  vec2 fl = floor(texel);\n"
-    "  vec2 f = texel - fl;\n"
-    "  vec2 aa = clamp((f - 0.5) * u_scale + 0.5, 0.0, 1.0);\n"
-    "  vec2 uv = (fl + 0.5 + aa) / u_tex_size;\n"
-    "  uv = clamp(uv, u_uv_bounds.xy, u_uv_bounds.zw);\n"
+    "vec3 sample_px(vec2 p) {\n"
+    "  vec2 uv = clamp((p + 0.5) / u_tex_size, u_uv_bounds.xy, u_uv_bounds.zw);\n"
     "  vec4 c = texture2D(u_tex, uv);\n"
-    "  gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n"
+    "  return vec3(c.b, c.g, c.r);\n"
+    "}\n"
+    "bool col_eq(vec3 a, vec3 b) {\n"
+    "  vec3 d = abs(a - b);\n"
+    "  return (d.r + d.g + d.b) < 0.085;\n"
+    "}\n"
+    "void main() {\n"
+    "  vec2 tc = v_uv * u_tex_size;\n"
+    "  vec2 p = floor(tc);\n"
+    "  vec2 f = tc - p;\n"
+    "  vec3 C = sample_px(p);\n"
+    "  vec3 N = sample_px(p + vec2( 0.0, -1.0));\n"
+    "  vec3 S = sample_px(p + vec2( 0.0,  1.0));\n"
+    "  vec3 W = sample_px(p + vec2(-1.0,  0.0));\n"
+    "  vec3 E = sample_px(p + vec2( 1.0,  0.0));\n"
+    "  vec3 out_c = C;\n"
+    "  if (!col_eq(N, S) && !col_eq(W, E)) {\n"
+    "    float aa = clamp(0.65 / max(u_scale.x, 1.0), 0.06, 0.22);\n"
+    "    if (f.x < 0.5 && f.y < 0.5 && col_eq(N, W)) {\n"
+    "      float d = f.x + f.y;\n"
+    "      float w = smoothstep(0.5 + aa, 0.5 - aa, d);\n"
+    "      out_c = mix(C, 0.5 * (N + W), w);\n"
+    "    } else if (f.x >= 0.5 && f.y < 0.5 && col_eq(N, E)) {\n"
+    "      float d = (1.0 - f.x) + f.y;\n"
+    "      float w = smoothstep(0.5 + aa, 0.5 - aa, d);\n"
+    "      out_c = mix(C, 0.5 * (N + E), w);\n"
+    "    } else if (f.x < 0.5 && f.y >= 0.5 && col_eq(S, W)) {\n"
+    "      float d = f.x + (1.0 - f.y);\n"
+    "      float w = smoothstep(0.5 + aa, 0.5 - aa, d);\n"
+    "      out_c = mix(C, 0.5 * (S + W), w);\n"
+    "    } else if (f.x >= 0.5 && f.y >= 0.5 && col_eq(S, E)) {\n"
+    "      float d = (1.0 - f.x) + (1.0 - f.y);\n"
+    "      float w = smoothstep(0.5 + aa, 0.5 - aa, d);\n"
+    "      out_c = mix(C, 0.5 * (S + E), w);\n"
+    "    }\n"
+    "  }\n"
+    "  gl_FragColor = vec4(out_c, 1.0);\n"
     "}\n";
 
 static const char* kSolidFragSrc =
@@ -710,25 +813,44 @@ static void* render_thread_fn(void* arg) {
                 int32_t anchor_right = vx + vw;
                 if (anchor_right > sw - margin_now) anchor_right = sw - margin_now;
                 dst_x = anchor_right - dst_w;
+                // Anchor so the magnified Weapon Panel cleanly covers the original bottom-right
+                // game panel (zero peeking duplicate "Bazooka" footer underneath!)
+                int32_t orig_x = vx + (int32_t)((float)vsx * (float)vw / (float)fw);
+                int32_t orig_y = vy + (int32_t)((float)vsy * (float)vh / (float)fh);
+                int32_t orig_w = (int32_t)((float)vsw * (float)vw / (float)fw + 1.0f);
+                int32_t orig_h = (int32_t)((float)vsh * (float)vh / (float)fh + 1.0f);
                 dst_y = (sh - full_dh) / 2;
+                int32_t orig_bottom = orig_y + orig_h;
+                if (dst_y + full_dh < orig_bottom) {
+                    dst_y = orig_bottom - full_dh;
+                }
                 if (dst_x < 8) dst_x = 8;
                 if (dst_y < 8) dst_y = 8;
+                if (dst_y + full_dh > sh - 6) dst_y = sh - full_dh - 6;
 
                 glEnable(GL_BLEND);
                 glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                 glViewport(0, 0, sw, sh);
                 glUseProgram(solid_prog);
-                glUniform4f(loc_solid_color, 0.03f, 0.05f, 0.08f, 0.48f * slide_frac);
+                glUniform4f(loc_solid_color, 0.03f, 0.05f, 0.08f, 0.50f * slide_frac);
                 glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, kPos);
                 glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, kUv);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+
+                // Cleanly mask any sliver of the un-magnified original Weapon Panel behind the scrim
+                if (orig_w > 0 && orig_h > 0) {
+                    int32_t gl_oy = sh - (orig_y + orig_h + 2);
+                    glViewport(orig_x - 2, gl_oy, orig_w + 4, orig_h + 4);
+                    glUniform4f(loc_solid_color, 0.04f, 0.06f, 0.10f, 0.94f * slide_frac);
+                    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+                }
 
                 int32_t bdr = (int32_t)(scale * 1.4f + 0.5f);
                 if (bdr < 2) bdr = 2;
                 if (bdr > 5) bdr = 5;
                 int32_t gl_by = sh - (dst_y + dst_h + bdr);
                 glViewport(dst_x - bdr, gl_by, dst_w + bdr * 2, dst_h + bdr * 2);
-                glUniform4f(loc_solid_color, 0.98f, 0.84f, 0.16f, 0.88f * slide_frac);
+                glUniform4f(loc_solid_color, 0.98f, 0.84f, 0.16f, 0.90f * slide_frac);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
                 glDisable(GL_BLEND);
 
@@ -740,8 +862,8 @@ static void* render_thread_fn(void* arg) {
                 int32_t gl_vy = sh - (dst_y + dst_h);
                 glViewport(dst_x, gl_vy, dst_w, dst_h);
                 glBindTexture(GL_TEXTURE_2D, tex);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
                 glUseProgram(wp_prog);
                 glUniform2f(loc_wp_tex_size, (float)fw, (float)fh);
                 glUniform2f(loc_wp_scale, scale, scale);
@@ -806,6 +928,10 @@ static void destroy_session_locked(JNIEnv* env) {
         (*env)->DeleteGlobalRef(env, s->asset_mgr_global);
         s->asset_mgr_global = NULL;
     }
+    if (s->activity_global && env) {
+        (*env)->DeleteGlobalRef(env, s->activity_global);
+        s->activity_global = NULL;
+    }
     free(s->fb_back);
     free(s->fb_front);
     pthread_cond_destroy(&s->render_cond);
@@ -828,6 +954,13 @@ Java_com_wormsworldparty_recomp_MainActivity_nativeStartGame(
     }
     if (g_sess) {
         WWPAndroidSession* s = g_sess;
+        if (s->activity_global) (*env)->DeleteGlobalRef(env, s->activity_global);
+        s->activity_global = (*env)->NewGlobalRef(env, thiz);
+        jclass cls = (*env)->GetObjectClass(env, thiz);
+        if (cls) {
+            s->mid_on_mm_vis = (*env)->GetMethodID(env, cls, "onMainMenuVisibilityChanged", "(Z)V");
+            (*env)->DeleteLocalRef(env, cls);
+        }
         s->aspect_fill = aspectFill != JNI_FALSE;
         s->linear_filter = linearFilter != JNI_FALSE;
         s->muted = muted != JNI_FALSE;
@@ -857,6 +990,15 @@ Java_com_wormsworldparty_recomp_MainActivity_nativeStartGame(
 
     s->asset_mgr_global = (*env)->NewGlobalRef(env, jAssetMgr);
     s->asset_mgr = AAssetManager_fromJava(env, s->asset_mgr_global);
+    (*env)->GetJavaVM(env, &s->jvm);
+    s->activity_global = (*env)->NewGlobalRef(env, thiz);
+    {
+        jclass cls = (*env)->GetObjectClass(env, thiz);
+        if (cls) {
+            s->mid_on_mm_vis = (*env)->GetMethodID(env, cls, "onMainMenuVisibilityChanged", "(Z)V");
+            (*env)->DeleteLocalRef(env, cls);
+        }
+    }
     s->pending_res_w = resW;
     s->pending_res_h = resH;
     s->aspect_fill = aspectFill != JNI_FALSE;

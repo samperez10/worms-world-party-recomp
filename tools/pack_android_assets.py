@@ -96,13 +96,14 @@ def main():
         dst_dir = assets_root / rel_dir
         dst_dir.mkdir(parents=True, exist_ok=True)
 
+        is_fesfx = rel_dir.parts and rel_dir.parts[0].lower() == "fesfx"
         for fname in files:
             low = fname.lower()
             if low.endswith((".exe", ".dll", ".bpl")):
                 continue
             src = Path(root) / fname
             sz = src.stat().st_size
-            if has_ffmpeg and low.endswith(".wav") and sz >= min_wav_bytes:
+            if has_ffmpeg and low.endswith(".wav") and sz >= min_wav_bytes and not is_fesfx:
                 dst = dst_dir / (fname[:-4] + ".flac")
                 flac_tasks.append((src, dst))
             else:

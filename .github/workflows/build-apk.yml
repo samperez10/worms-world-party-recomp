@@ -35,13 +35,14 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y ccache ffmpeg ninja-build innoextract
-          pip install pefile capstone
+          pip install pefile capstone pillow
           mkdir -p inputs/wwp_raw
           gh release download assets-wwp -p "*.exe" -D inputs/wwp_raw
           innoextract --silent --output-dir inputs/wwp_raw inputs/wwp_raw/*.exe
           mv inputs/wwp_raw/app inputs/wwp
           rm -rf inputs/wwp_raw
           python3 tools/wwp_lift.py inputs/wwp -o generated
+          python3 tools/build_wwp_icon.py inputs/wwp inputs/res
           python3 tools/pack_android_assets.py inputs/wwp inputs/android_assets/wwp \
             --image-bin generated/exe/image.bin \
             --landgen-bin generated/landgen/image.bin
@@ -75,6 +76,7 @@ jobs:
           unzip -t "$apk" assets/wwp/exe/image.bin
           unzip -t "$apk" assets/wwp/landgen/image.bin
           unzip -t "$apk" assets/wwp/dir_index.txt
+          unzip -l "$apk" | grep -E "ic_wwp_(bg|fg)\.png"
           python3 - "$apk" <<'PY'
           import sys, zipfile
           with zipfile.ZipFile(sys.argv[1]) as z:

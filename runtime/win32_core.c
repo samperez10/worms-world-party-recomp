@@ -1158,7 +1158,11 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
     if (!strcmp(name, "GetTickCount")) { wwp_ret(c, 0, wwp_now_ms(p)); return true; }
     if (!strcmp(name, "Sleep")) {
         uint32_t ms = wwp_arg(c, 0);
+#ifndef WWP_ANDROID_APP
         p->time_offset_ms += (ms > 16u ? 16u : ms);
+#else
+        (void)ms;
+#endif
         if (p->on_idle) p->on_idle(p);
         wwp_ret(c, 1, 0);
         return true;

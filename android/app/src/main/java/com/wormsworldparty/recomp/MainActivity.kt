@@ -161,6 +161,7 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var multicastLock: WifiManager.MulticastLock? = null
     private var weaponPanelOpen = false
     private var escMenuOpen = false
+    private var escConfirmOpenedMs = 0L
     private var canSwitchWorm = false
     private var targetingMode = false
     private var userPannedCamera = false
@@ -199,6 +200,26 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
     private var currentFuse = 3
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).roundToInt()
+
+    // Invoked directly from native on_game_present on the exact frame Fade.fx / dialog state flips
+    @Suppress("unused")
+    fun onMainMenuVisibilityChanged(visible: Boolean) {
+        runOnUiThread {
+            if (onMainMenu != visible) {
+                onMainMenu = visible
+                lastTapMs = 0L
+                touchHud.onMainMenu = visible
+                if (visible && sessionId != 0L) {
+                    if (nativeGetViewportRect(sessionId, vpRectBuf)) {
+                        touchHud.updateViewportRect(vpRectBuf[0], vpRectBuf[1], vpRectBuf[2], vpRectBuf[3])
+                    }
+                    if (nativeGetLogoRect(sessionId, logoRectBuf)) {
+                        touchHud.updateLogoRect(logoRectBuf[0], logoRectBuf[1], logoRectBuf[2], logoRectBuf[3])
+                    }
+                }
+            }
+        }
+    }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
@@ -520,7 +541,8 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress) {
                         val ip = addr.hostAddress ?: continue
-                        if (nif.name.startsWith("wlan") || nif.name.startsWith("eth") || nif.name.startsWith("ap")) {
+                        if (nif.name.startsWith("wlan") || nif.name.startsWith("eth") ||
+                            nif.name.startsWith("ap") || nif.name.startsWith("swlan")) {
                             return ip
                         }
                         if (fallback == null) fallback = ip
@@ -766,58 +788,94 @@ class MainActivity : Activity(), SurfaceHolder.Callback {
             }
 
             if (escMenuOpen) {
-                // Direct 1-tap buttons + live Volume slider dragging on WA's native Esc Pause / Confirm menu
+                // Direct 1-tap buttons + live Volume slider dragging on WWP's native Esc Pause / Confirm menu.
+                // Confirm Popup (state == 2) uses hover-on-DOWN + clean click-on-UP so tapping
+                // "Force Sudden Death" or "Quit The Game" never triggers default "No" during slide-in!
                 when (action) {
                     MotionEvent.ACTION_DOWN -> {
                         activePointerId = event.getPointerId(0)
                         val hasRect = nativeGetEscMenuRect(sessionId, escRectBuf)
+                        val curSt = if (hasRect) escRectBuf[4].roundToInt() else 0
                         val pad = 10f * density
                         val inside = hasRect &&
                             event.x >= escRectBuf[0] - pad && event.x <= escRectBuf[2] + pad &&
                             event.y >= escRectBuf[1] - pad && event.y <= escRectBuf[3] + pad
                         if (inside) {
                             escDragging = true
-                            escDragState = escRectBuf[4].roundToInt()
+                            escDragState = curSt
                             val (gx, gy) = mapPoint(event.x, event.y)
                             surfaceView.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                             nativeSendMouseMove(sessionId, gx, gy)
-                            nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                            // State 1 (Pause Menu) supports immediate press/drag for the Volume slider;
+                            // State 2 (Confirm Popup) only hovers on DOWN and pulses click on UP!
+                            if (curSt == 1) {
+                                nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                            }
                         } else {
                             escDragging = false
-                            escDragState = 0
+                            escDragState = curSt
                         }
                         return true
                     }
                     MotionEvent.ACTION_MOVE -> {
                         val idx = event.findPointerIndex(activePointerId)
                         if (idx >= 0 && escDragging) {
-                            // If a button click switched escState (e.g., Pause -> Are You Sure?),
-                            // release drag so the user must lift and tap YES/NO deliberately.
                             val nowState = if (nativeGetEscMenuRect(sessionId, escRectBuf)) {
                                 escRectBuf[4].roundToInt()
                             } else 0
+                            val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
                             if (nowState == escDragState && nowState != 0) {
-                                val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
                                 nativeSendMouseMove(sessionId, gx, gy)
                             } else {
-                                val (gx, gy) = mapPoint(event.getX(idx), event.getY(idx))
-                                nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                                // State flipped (e.g., 1 -> 2 Confirm Popup opened!): release drag immediately
+                                // and mark transition timestamp so lifting finger never dismisses the popup.
+                                if (escDragState == 1) {
+                                    nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                                }
+                                if (nowState == 2) {
+                                    escConfirmOpenedMs = SystemClock.uptimeMillis()
+                                }
                                 escDragging = false
-                                escDragState = 0
+                                escDragState = -1
                             }
                         }
                         return true
                     }
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         val idx = event.findPointerIndex(activePointerId)
+                        val sx = if (idx >= 0) event.getX(idx) else event.x
+                        val sy = if (idx >= 0) event.getY(idx) else event.y
+                        val nowHasRect = nativeGetEscMenuRect(sessionId, escRectBuf)
+                        val nowState = if (nowHasRect) escRectBuf[4].roundToInt() else 0
+                        if (nowState == 2 && escDragState == 1) {
+                            escConfirmOpenedMs = SystemClock.uptimeMillis()
+                        }
                         if (escDragging) {
-                            val sx = if (idx >= 0) event.getX(idx) else event.x
-                            val sy = if (idx >= 0) event.getY(idx) else event.y
                             val (gx, gy) = mapPoint(sx, sy)
-                            nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
-                        } else if (action == MotionEvent.ACTION_UP) {
-                            // Tapping empty space outside the Esc panel cleanly resumes / goes back
-                            tapKey(TouchHudView.VK_ESCAPE)
+                            if (escDragState == 1) {
+                                nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                            } else if (escDragState == 2 && action == MotionEvent.ACTION_UP && nowState == 2) {
+                                val pad = 10f * density
+                                val stillInside = nowHasRect &&
+                                    sx >= escRectBuf[0] - pad && sx <= escRectBuf[2] + pad &&
+                                    sy >= escRectBuf[1] - pad && sy <= escRectBuf[3] + pad
+                                if (stillInside) {
+                                    nativeSendMouseMove(sessionId, gx, gy)
+                                    nativeSendMouseButton(sessionId, BTN_LEFT, true, gx, gy)
+                                    uiHandler.postDelayed({
+                                        if (sessionId != 0L) {
+                                            nativeSendMouseButton(sessionId, BTN_LEFT, false, gx, gy)
+                                        }
+                                    }, 45L)
+                                }
+                            }
+                        } else if (action == MotionEvent.ACTION_UP && escDragState != -1) {
+                            // Tapping empty space outside Esc panel cleanly resumes / goes back,
+                            // EXCEPT during the first 350ms after Confirm Popup opens (prevents accidental dismiss)
+                            val sinceConfirm = SystemClock.uptimeMillis() - escConfirmOpenedMs
+                            if (nowState != 2 || sinceConfirm > 350L) {
+                                tapKey(TouchHudView.VK_ESCAPE)
+                            }
                         }
                         escDragging = false
                         escDragState = 0

@@ -28,6 +28,7 @@ static bool g_saw_main_menu = false;
 static bool g_saw_match = false;
 static bool g_saw_wp = false;
 static bool g_saw_esc = false;
+static bool g_saw_confirm = false;
 static bool g_saw_quit_to_menu = false;
 static bool g_saw_clean_exit = false;
 static bool g_modes_ok = false;
@@ -222,7 +223,7 @@ static void on_idle(WWPProcess* p) {
 
     if (g_modes_smoke) {
         skip_intro_ticks(p);
-        static bool sp_ok = false, mp_ok = false;
+        static bool sp_ok = false, mp_ok = false, net_ok = false, opt_ok = false, quit_dlg_ok = false;
         if (g_idle_ticks == 280) {
             g_saw_main_menu = has_main_menu_logo(p);
             WWPWindow* sp = find_visible_button(p, 1000u, "SINGLE");
@@ -251,17 +252,91 @@ static void on_idle(WWPProcess* p) {
         } else if (g_idle_ticks == 382) {
             wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
         } else if (g_idle_ticks == 435) {
-            // Verify we navigated to a Multiplayer/Hotseat/LAN dialog with active controls
+            // Verify Multiplayer/Hotseat dialog & assert Terrain rectangle glitch is fixed
             int vis_btns = 0;
             for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
                 if (p->windows[i].used && p->windows[i].visible && p->windows[i].ctrl_kind == WWP_CTRL_BUTTON)
                     vis_btns++;
             }
-            mp_ok = (!has_main_menu_logo(p) && vis_btns >= 2);
-            printf("[WWP Modes] Multiplayer screen vis_btns=%d -> %s\n", vis_btns, mp_ok ? "PASS" : "FAIL");
+            bool no_glitch = true;
+            if (g_last_frame && g_last_w >= 800 && g_last_h >= 300) {
+                uint32_t sky_px = g_last_frame[43u * g_last_w + 600u] & 0x00ffffffu;
+                uint32_t corner_px = g_last_frame[255u * g_last_w + 784u] & 0x00ffffffu;
+                if (sky_px == 0x3f3f00u || corner_px == 0x3f3f00u) no_glitch = false;
+            }
+            mp_ok = (!has_main_menu_logo(p) && vis_btns >= 2 && no_glitch);
+            printf("[WWP Modes] Multiplayer screen vis_btns=%d no_glitch=%d -> %s\n",
+                   vis_btns, (int)no_glitch, mp_ok ? "PASS" : "FAIL");
             fflush(stdout);
+            if (getenv("WWP_DUMP_MP")) wwp_dump_window_tree(p);
             save_shot("modes_mp.ppm");
-            g_modes_ok = g_saw_main_menu && sp_ok && mp_ok;
+            WWPWindow* back = find_visible_button(p, 1215u, NULL);
+            click_window_center(p, back, true);
+        } else if (g_idle_ticks == 437) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 495) {
+            // Navigate to Network / LAN screen (ctrl_id 1001)
+            WWPWindow* net_btn = find_visible_button(p, 1001u, "Network");
+            click_window_center(p, net_btn, true);
+        } else if (g_idle_ticks == 497) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 555) {
+            int vis_btns = 0;
+            for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+                if (p->windows[i].used && p->windows[i].visible && p->windows[i].ctrl_kind == WWP_CTRL_BUTTON)
+                    vis_btns++;
+            }
+            net_ok = (!has_main_menu_logo(p) && vis_btns >= 2);
+            printf("[WWP Modes] Network screen vis_btns=%d -> %s\n", vis_btns, net_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            if (getenv("WWP_DUMP_SWEEP")) wwp_dump_window_tree(p);
+            save_shot("modes_network.ppm");
+            WWPWindow* back = find_visible_button(p, 1215u, NULL);
+            if (!back) back = find_visible_button(p, 1351u, "BACK");
+            if (!back) back = find_visible_button(p, 2u, NULL);
+            click_window_center(p, back, true);
+        } else if (g_idle_ticks == 557) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 615) {
+            // Navigate to Options / Config screen (ctrl_id 1004)
+            WWPWindow* opt_btn = find_visible_button(p, 1004u, "Config");
+            click_window_center(p, opt_btn, true);
+        } else if (g_idle_ticks == 617) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 675) {
+            int vis_btns = 0;
+            for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+                if (p->windows[i].used && p->windows[i].visible && p->windows[i].ctrl_kind == WWP_CTRL_BUTTON)
+                    vis_btns++;
+            }
+            opt_ok = (!has_main_menu_logo(p) && vis_btns >= 2);
+            printf("[WWP Modes] Options screen vis_btns=%d -> %s\n", vis_btns, opt_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            if (getenv("WWP_DUMP_SWEEP")) wwp_dump_window_tree(p);
+            save_shot("modes_options.ppm");
+            WWPWindow* back = find_visible_button(p, 1215u, NULL);
+            if (!back) back = find_visible_button(p, 1351u, "BACK");
+            if (!back) back = find_visible_button(p, 2u, NULL);
+            click_window_center(p, back, true);
+        } else if (g_idle_ticks == 677) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 735) {
+            // Open Quit X dialog (ctrl_id 1215) to verify clean rendering & responsiveness
+            WWPWindow* qbtn = find_visible_button(p, 1215u, "QUIT");
+            click_window_center(p, qbtn, true);
+        } else if (g_idle_ticks == 737) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 785) {
+            int vis_btns = 0;
+            for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+                if (p->windows[i].used && p->windows[i].visible && p->windows[i].ctrl_kind == WWP_CTRL_BUTTON)
+                    vis_btns++;
+            }
+            quit_dlg_ok = (vis_btns >= 2);
+            printf("[WWP Modes] Quit dialog vis_btns=%d -> %s\n", vis_btns, quit_dlg_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("modes_quit_dlg.ppm");
+            g_modes_ok = g_saw_main_menu && sp_ok && mp_ok && net_ok && opt_ok && quit_dlg_ok;
             p->quit_posted = true;
             longjmp(g_exit_jmp, 1);
         }
@@ -367,6 +442,37 @@ static void on_idle(WWPProcess* p) {
                         fflush(stdout);
                     }
                     save_shot("pause_menu.ppm");
+                    // Tap "Force Sudden Death" (top half of Esc Pause Menu) and HOLD for 6 ticks (~120ms)
+                    // mimicking a real Android finger tap to prove Confirm Popup does NOT auto-dismiss!
+                    if (g_saw_esc) {
+                        int32_t sd_x = esc_x + esc_w / 2;
+                        int32_t sd_y = esc_y + esc_h / 4;
+                        wwp_inject_mouse_move(p, sd_x, sd_y);
+                        wwp_inject_mouse_button(p, 0, true, sd_x, sd_y);
+                    }
+                } else if (pt == 106) {
+                    wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+                } else if (pt == 140) {
+                    int32_t cx = 0, cy = 0, cw = 0, ch = 0;
+                    uint32_t cst = 0;
+                    if (wwp_ui_get_esc_menu_rect(p, &cx, &cy, &cw, &ch, &cst) && cst == 2u) {
+                        g_saw_confirm = true;
+                        printf("[WWP Playtest] Confirm Popup STAYED OPEN state=%u rect=(%d,%d %dx%d)!\n",
+                               cst, cx, cy, cw, ch);
+                        fflush(stdout);
+                        save_shot("confirm_popup.ppm");
+                        // Tap "Yes" (left half of Confirm Popup)
+                        int32_t yes_x = cx + cw / 4;
+                        int32_t yes_y = cy + (ch * 3) / 4;
+                        wwp_inject_mouse_move(p, yes_x, yes_y);
+                        wwp_inject_mouse_button(p, 0, true, yes_x, yes_y);
+                    } else {
+                        printf("[WWP Playtest] WARNING: Confirm Popup did not stay open (cst=%u)\n", cst);
+                        fflush(stdout);
+                    }
+                } else if (pt == 143) {
+                    wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+                } else if (pt == 160) {
                     bool qm = wwp_ui_quit_match_to_menu(p);
                     printf("[WWP Playtest] wwp_ui_quit_match_to_menu() -> %d\n", (int)qm);
                     fflush(stdout);
@@ -481,8 +587,52 @@ static int run_net_loopback_test(void) {
 
     push32(c, 0u); push32(c, 32u); push32(c, rx); push32(c, acc); push32(c, 0xdead000au);
     wwp_net_call(proc, "WSOCK32.dll", "recv");
-    bool ok = (strcmp((const char*)(arena + rx), "WWP_PING") == 0);
-    printf("[WWP NetTest] Loopback payload='%s' -> %s\n", (const char*)(arena + rx), ok ? "PASS" : "FAIL");
+    bool tcp_ok = (strcmp((const char*)(arena + rx), "WWP_PING") == 0);
+
+    // Verify WSOCK32.dll!shutdown (ordinal 22) cleans up cleanly without ESP corruption
+    uint32_t esp_before = c->esp;
+    push32(c, 2u); push32(c, cli); push32(c, 0xdead000bu);
+    bool sh_handled = wwp_net_call(proc, "WSOCK32.dll", "ord_22");
+    bool sh_ok = sh_handled && (c->eax == 0u) && (c->esp == esp_before);
+
+    // Verify IPHLPAPI.DLL!GetIpAddrTable returns valid LAN/loopback IPv4 entry
+    uint32_t tbl = wwp_heap_alloc(proc, 64, true);
+    uint32_t tlen = wwp_heap_alloc(proc, 4, true);
+    mem_wr32(arena, tlen, 64u);
+    push32(c, 0u); push32(c, tlen); push32(c, tbl); push32(c, 0xdead000cu);
+    bool ip_handled = wwp_net_call(proc, "IPHLPAPI.DLL", "GetIpAddrTable");
+    bool ip_ok = ip_handled && (c->eax == 0u) && (mem_rd32(arena, tbl) == 1u) && (mem_rd32(arena, tbl + 4u) != 0u);
+
+    // Verify UDP LAN discovery socket sendto/recvfrom loopback
+    push32(c, 17u); push32(c, 2u); push32(c, 2u); push32(c, 0xdead000du);
+    wwp_net_call(proc, "WSOCK32.dll", "socket");
+    uint32_t udp_rx = c->eax;
+    uint32_t usa = wwp_heap_alloc(proc, 16, true);
+    mem_wr16(arena, usa + 0u, 2u);
+    mem_wr16(arena, usa + 2u, 0u);
+    mem_wr32(arena, usa + 4u, 0x0100007fu);
+    push32(c, 16u); push32(c, usa); push32(c, udp_rx); push32(c, 0xdead000eu);
+    wwp_net_call(proc, "WSOCK32.dll", "bind");
+    mem_wr32(arena, slen, 16u);
+    push32(c, slen); push32(c, usa); push32(c, udp_rx); push32(c, 0xdead000fu);
+    wwp_net_call(proc, "WSOCK32.dll", "getsockname");
+
+    push32(c, 17u); push32(c, 2u); push32(c, 2u); push32(c, 0xdead0010u);
+    wwp_net_call(proc, "WSOCK32.dll", "socket");
+    uint32_t udp_tx = c->eax;
+    uint32_t utx = wwp_heap_alloc(proc, 32, true);
+    uint32_t urx = wwp_heap_alloc(proc, 32, true);
+    strcpy((char*)(arena + utx), "WWP_LAN_HELLO");
+    push32(c, 16u); push32(c, usa); push32(c, 0u); push32(c, 14u); push32(c, utx); push32(c, udp_tx); push32(c, 0xdead0011u);
+    wwp_net_call(proc, "WSOCK32.dll", "sendto");
+    mem_wr32(arena, slen, 16u);
+    push32(c, slen); push32(c, sa); push32(c, 0u); push32(c, 32u); push32(c, urx); push32(c, udp_rx); push32(c, 0xdead0012u);
+    wwp_net_call(proc, "WSOCK32.dll", "recvfrom");
+    bool udp_ok = (strcmp((const char*)(arena + urx), "WWP_LAN_HELLO") == 0);
+
+    bool ok = tcp_ok && sh_ok && ip_ok && udp_ok;
+    printf("[WWP NetTest] tcp=%d shutdown=%d iphlpapi=%d udp=%d -> %s\n",
+           (int)tcp_ok, (int)sh_ok, (int)ip_ok, (int)udp_ok, ok ? "PASS" : "FAIL");
     wwp_process_destroy(proc);
     free(proc);
     munmap(arena, WWP_ARENA_SIZE);
@@ -577,9 +727,9 @@ static int run_session(const char* game_dir, const char* save_dir) {
     if (g_test_quit) return (g_saw_main_menu && g_saw_clean_exit) ? 0 : 1;
     if (g_modes_smoke) return g_modes_ok ? 0 : 1;
     if (g_playtest) {
-        bool ok = g_saw_main_menu && g_saw_match && lg_runs >= 1u && g_saw_esc && g_saw_quit_to_menu;
-        printf("[WWP Playtest Summary] menu=%d match=%d landgen=%u wp=%d esc=%d quit_to_menu=%d audio_peak=%.4f -> %s\n",
-               (int)g_saw_main_menu, (int)g_saw_match, lg_runs, (int)g_saw_wp, (int)g_saw_esc,
+        bool ok = g_saw_main_menu && g_saw_match && lg_runs >= 1u && g_saw_esc && g_saw_confirm && g_saw_quit_to_menu;
+        printf("[WWP Playtest Summary] menu=%d match=%d landgen=%u wp=%d esc=%d confirm=%d quit_to_menu=%d audio_peak=%.4f -> %s\n",
+               (int)g_saw_main_menu, (int)g_saw_match, lg_runs, (int)g_saw_wp, (int)g_saw_esc, (int)g_saw_confirm,
                (int)g_saw_quit_to_menu, g_audio_peak, ok ? "PASS" : "FAIL");
         return ok ? 0 : 1;
     }

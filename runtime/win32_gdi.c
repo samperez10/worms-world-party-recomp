@@ -329,6 +329,53 @@ static void write_dc_pixel(WWPProcess* p, WWPDc* dc, int32_t x, int32_t y, uint3
     }
 }
 
+static bool dc_get_fast32(WWPProcess* p, WWPDc* dc, uint32_t** out_base, int32_t* out_w, int32_t* out_h,
+                          int32_t* out_stride_px, int32_t* out_ox, int32_t* out_oy,
+                          bool* out_bottom_up, bool* out_is_scr) {
+    if (!dc) return false;
+    if (dc->is_screen) {
+        if (!p->fb_rgba || p->fb_width == 0 || p->fb_height == 0) return false;
+        int32_t ox = 0, oy = 0;
+        if (dc->hwnd) wwp_ui_get_window_origin(p, dc->hwnd, &ox, &oy);
+        *out_base = p->fb_rgba;
+        *out_w = (int32_t)p->fb_width;
+        *out_h = (int32_t)p->fb_height;
+        *out_stride_px = (int32_t)p->fb_width;
+        *out_ox = ox + dc->vport_ox;
+        *out_oy = oy + dc->vport_oy;
+        *out_bottom_up = false;
+        *out_is_scr = true;
+        return true;
+    }
+    WWPGdiObj* bm = get_gdi_obj(p, dc->sel_bitmap);
+    if (!bm || bm->kind != WWP_GDI_BITMAP || bm->width <= 0 || bm->height <= 0) return false;
+    if (bm->host_pixels) {
+        *out_base = (uint32_t*)bm->host_pixels;
+        *out_w = bm->width;
+        *out_h = bm->height;
+        *out_stride_px = bm->width;
+        *out_ox = dc->vport_ox;
+        *out_oy = dc->vport_oy;
+        *out_bottom_up = false;
+        *out_is_scr = false;
+        return true;
+    }
+    if (bm->bits_va && bm->bpp == 32) {
+        int32_t ap = bm->pitch < 0 ? -bm->pitch : bm->pitch;
+        if ((ap & 3) != 0) return false;
+        *out_base = (uint32_t*)(p->cpu.mem + bm->bits_va);
+        *out_w = bm->width;
+        *out_h = bm->height;
+        *out_stride_px = ap / 4;
+        *out_ox = dc->vport_ox;
+        *out_oy = dc->vport_oy;
+        *out_bottom_up = (bm->pitch < 0);
+        *out_is_scr = false;
+        return true;
+    }
+    return false;
+}
+
 static uint32_t apply_rop(uint32_t rop, uint32_t dst_c, uint32_t src_c, uint32_t pat_c) {
     switch (rop) {
     case 0x00cc0020u: return src_c; // SRCCOPY
@@ -570,13 +617,69 @@ bool wwp_gdi32_call(WWPProcess* p, const char* name) {
                     }
                 }
             } else {
-                for (int32_t y = 0; y < dh; y++) {
-                    int32_t py = need_src ? (sy + (y * sh) / dh) : 0;
-                    for (int32_t x = 0; x < dw; x++) {
-                        int32_t px = need_src ? (sx + (x * sw) / dw) : 0;
-                        uint32_t sc = need_src ? read_dc_pixel(p, src, px, py) : 0xff000000u;
-                        uint32_t dc_px = need_dst ? read_dc_pixel(p, dst, dx + x, dy + y) : 0xff000000u;
-                        write_dc_pixel(p, dst, dx + x, dy + y, apply_rop(rop, dc_px, sc, pat_c));
+                uint32_t *db = NULL, *sb = NULL;
+                int32_t dbw = 0, dbh = 0, dstr = 0, dox = 0, doy = 0;
+                int32_t sbw = 0, sbh = 0, sstr = 0, sox = 0, soy = 0;
+                bool dbu = false, dscr = false, sbu = false, sscr = false;
+                if (rop == 0x00cc0020u &&
+                    dc_get_fast32(p, dst, &db, &dbw, &dbh, &dstr, &dox, &doy, &dbu, &dscr) &&
+                    dc_get_fast32(p, src, &sb, &sbw, &sbh, &sstr, &sox, &soy, &sbu, &sscr)) {
+                    int32_t x0 = dx + dox, y0 = dy + doy;
+                    int32_t xs = x0 < 0 ? -x0 : 0;
+                    int32_t xe = (x0 + dw > dbw) ? (dbw - x0) : dw;
+                    int32_t ys = y0 < 0 ? -y0 : 0;
+                    int32_t ye = (y0 + dh > dbh) ? (dbh - y0) : dh;
+                    if (!stretch) {
+                        int32_t sx0 = sx + sox, sy0 = sy + soy;
+                        if (sx0 + xs < 0) xs = -sx0;
+                        if (sx0 + xe > sbw) xe = sbw - sx0;
+                        if (sy0 + ys < 0) ys = -sy0;
+                        if (sy0 + ye > sbh) ye = sbh - sy0;
+                        int32_t cnt = xe - xs;
+                        if (cnt > 0 && ys < ye) {
+                            for (int32_t y = ys; y < ye; y++) {
+                                int32_t ty = y0 + y, fy = sy0 + y;
+                                int32_t dry = dbu ? (dbh - 1 - ty) : ty;
+                                int32_t sry = sbu ? (sbh - 1 - fy) : fy;
+                                uint32_t* drow = db + (size_t)dry * (size_t)dstr + (x0 + xs);
+                                const uint32_t* srow = sb + (size_t)sry * (size_t)sstr + (sx0 + xs);
+                                if (dscr) {
+                                    for (int32_t i = 0; i < cnt; i++) drow[i] = srow[i] | 0xff000000u;
+                                } else {
+                                    memcpy(drow, srow, (size_t)cnt * 4u);
+                                }
+                            }
+                            if (dscr) p->fb_dirty = true;
+                        }
+                    } else if (xs < xe && ys < ye) {
+                        uint32_t sx_step = (uint32_t)(((uint64_t)(uint32_t)sw << 16) / (uint32_t)dw);
+                        uint32_t sx_base = (uint32_t)xs * sx_step;
+                        for (int32_t y = ys; y < ye; y++) {
+                            int32_t fy = sy + (int32_t)(((int64_t)y * sh) / dh) + soy;
+                            if (fy < 0 || fy >= sbh) continue;
+                            int32_t ty = y0 + y;
+                            int32_t dry = dbu ? (dbh - 1 - ty) : ty;
+                            int32_t sry = sbu ? (sbh - 1 - fy) : fy;
+                            uint32_t* drow = db + (size_t)dry * (size_t)dstr + x0;
+                            const uint32_t* srow = sb + (size_t)sry * (size_t)sstr;
+                            uint32_t sx_q = sx_base;
+                            for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
+                                int32_t fx = sx + (int32_t)(sx_q >> 16) + sox;
+                                if ((uint32_t)fx >= (uint32_t)sbw) continue;
+                                drow[x] = srow[fx] | 0xff000000u;
+                            }
+                        }
+                        if (dscr) p->fb_dirty = true;
+                    }
+                } else {
+                    for (int32_t y = 0; y < dh; y++) {
+                        int32_t py = need_src ? (sy + (y * sh) / dh) : 0;
+                        for (int32_t x = 0; x < dw; x++) {
+                            int32_t px = need_src ? (sx + (x * sw) / dw) : 0;
+                            uint32_t sc = need_src ? read_dc_pixel(p, src, px, py) : 0xff000000u;
+                            uint32_t dc_px = need_dst ? read_dc_pixel(p, dst, dx + x, dy + y) : 0xff000000u;
+                            write_dc_pixel(p, dst, dx + x, dy + y, apply_rop(rop, dc_px, sc, pat_c));
+                        }
                     }
                 }
             }
@@ -686,13 +789,46 @@ bool wwp_gdi32_call(WWPProcess* p, const char* name) {
         uint32_t key_ref = wwp_arg(c, 10);
         uint32_t key_rgb = ((key_ref & 0xffu) << 16) | (key_ref & 0x00ff00u) | ((key_ref >> 16) & 0xffu);
         if (dst && src && dw > 0 && dh > 0 && sw > 0 && sh > 0) {
-            for (int32_t y = 0; y < dh; y++) {
-                int32_t py = sy + (y * sh) / dh;
-                for (int32_t x = 0; x < dw; x++) {
-                    int32_t px = sx + (x * sw) / dw;
-                    uint32_t sc = read_dc_pixel(p, src, px, py);
-                    if ((sc & 0x00ffffffu) == key_rgb) continue;
-                    write_dc_pixel(p, dst, dx + x, dy + y, sc);
+            uint32_t *db = NULL, *sb = NULL;
+            int32_t dbw = 0, dbh = 0, dstr = 0, dox = 0, doy = 0;
+            int32_t sbw = 0, sbh = 0, sstr = 0, sox = 0, soy = 0;
+            bool dbu = false, dscr = false, sbu = false, sscr = false;
+            if (dc_get_fast32(p, dst, &db, &dbw, &dbh, &dstr, &dox, &doy, &dbu, &dscr) &&
+                dc_get_fast32(p, src, &sb, &sbw, &sbh, &sstr, &sox, &soy, &sbu, &sscr)) {
+                int32_t x0 = dx + dox, y0 = dy + doy;
+                int32_t xs = x0 < 0 ? -x0 : 0;
+                int32_t xe = (x0 + dw > dbw) ? (dbw - x0) : dw;
+                int32_t ys = y0 < 0 ? -y0 : 0;
+                int32_t ye = (y0 + dh > dbh) ? (dbh - y0) : dh;
+                uint32_t sx_step = (uint32_t)(((uint64_t)(uint32_t)sw << 16) / (uint32_t)dw);
+                uint32_t sx_base = (uint32_t)xs * sx_step;
+                for (int32_t y = ys; y < ye; y++) {
+                    int32_t fy = sy + (int32_t)(((int64_t)y * sh) / dh) + soy;
+                    if (fy < 0 || fy >= sbh) continue;
+                    int32_t ty = y0 + y;
+                    int32_t dry = dbu ? (dbh - 1 - ty) : ty;
+                    int32_t sry = sbu ? (sbh - 1 - fy) : fy;
+                    uint32_t* drow = db + (size_t)dry * (size_t)dstr + x0;
+                    const uint32_t* srow = sb + (size_t)sry * (size_t)sstr;
+                    uint32_t sx_q = sx_base;
+                    for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
+                        int32_t fx = sx + (int32_t)(sx_q >> 16) + sox;
+                        if ((uint32_t)fx >= (uint32_t)sbw) continue;
+                        uint32_t sc = srow[fx];
+                        if ((sc & 0x00ffffffu) == key_rgb) continue;
+                        drow[x] = sc | 0xff000000u;
+                    }
+                }
+                if (dscr) p->fb_dirty = true;
+            } else {
+                for (int32_t y = 0; y < dh; y++) {
+                    int32_t py = sy + (y * sh) / dh;
+                    for (int32_t x = 0; x < dw; x++) {
+                        int32_t px = sx + (x * sw) / dw;
+                        uint32_t sc = read_dc_pixel(p, src, px, py);
+                        if ((sc & 0x00ffffffu) == key_rgb) continue;
+                        write_dc_pixel(p, dst, dx + x, dy + y, sc);
+                    }
                 }
             }
         }
@@ -708,22 +844,66 @@ bool wwp_gdi32_call(WWPProcess* p, const char* name) {
         uint32_t const_a = (bf >> 16) & 0xffu;
         bool use_src_a = ((bf >> 24) & 1u) != 0;
         if (dst && src && dw > 0 && dh > 0 && sw > 0 && sh > 0) {
-            for (int32_t y = 0; y < dh; y++) {
-                int32_t py = sy + (y * sh) / dh;
-                for (int32_t x = 0; x < dw; x++) {
-                    int32_t px = sx + (x * sw) / dw;
-                    uint32_t sc = read_dc_pixel(p, src, px, py);
-                    uint32_t sa = use_src_a ? (((sc >> 24) & 0xffu) * const_a / 255u) : const_a;
-                    if (sa == 0u) continue;
-                    if (sa >= 255u) {
-                        write_dc_pixel(p, dst, dx + x, dy + y, sc);
-                    } else {
-                        uint32_t dc_px = read_dc_pixel(p, dst, dx + x, dy + y);
-                        uint32_t ia = 255u - sa;
-                        uint32_t r = (((sc >> 16) & 0xffu) * sa + ((dc_px >> 16) & 0xffu) * ia) / 255u;
-                        uint32_t g = (((sc >> 8) & 0xffu) * sa + ((dc_px >> 8) & 0xffu) * ia) / 255u;
-                        uint32_t b = ((sc & 0xffu) * sa + (dc_px & 0xffu) * ia) / 255u;
-                        write_dc_pixel(p, dst, dx + x, dy + y, 0xff000000u | (r << 16) | (g << 8) | b);
+            uint32_t *db = NULL, *sb = NULL;
+            int32_t dbw = 0, dbh = 0, dstr = 0, dox = 0, doy = 0;
+            int32_t sbw = 0, sbh = 0, sstr = 0, sox = 0, soy = 0;
+            bool dbu = false, dscr = false, sbu = false, sscr = false;
+            if (dc_get_fast32(p, dst, &db, &dbw, &dbh, &dstr, &dox, &doy, &dbu, &dscr) &&
+                dc_get_fast32(p, src, &sb, &sbw, &sbh, &sstr, &sox, &soy, &sbu, &sscr)) {
+                int32_t x0 = dx + dox, y0 = dy + doy;
+                int32_t xs = x0 < 0 ? -x0 : 0;
+                int32_t xe = (x0 + dw > dbw) ? (dbw - x0) : dw;
+                int32_t ys = y0 < 0 ? -y0 : 0;
+                int32_t ye = (y0 + dh > dbh) ? (dbh - y0) : dh;
+                uint32_t sx_step = (uint32_t)(((uint64_t)(uint32_t)sw << 16) / (uint32_t)dw);
+                uint32_t sx_base = (uint32_t)xs * sx_step;
+                for (int32_t y = ys; y < ye; y++) {
+                    int32_t fy = sy + (int32_t)(((int64_t)y * sh) / dh) + soy;
+                    if (fy < 0 || fy >= sbh) continue;
+                    int32_t ty = y0 + y;
+                    int32_t dry = dbu ? (dbh - 1 - ty) : ty;
+                    int32_t sry = sbu ? (sbh - 1 - fy) : fy;
+                    uint32_t* drow = db + (size_t)dry * (size_t)dstr + x0;
+                    const uint32_t* srow = sb + (size_t)sry * (size_t)sstr;
+                    uint32_t sx_q = sx_base;
+                    for (int32_t x = xs; x < xe; x++, sx_q += sx_step) {
+                        int32_t fx = sx + (int32_t)(sx_q >> 16) + sox;
+                        if ((uint32_t)fx >= (uint32_t)sbw) continue;
+                        uint32_t sc = srow[fx];
+                        uint32_t sa = use_src_a ? (((sc >> 24) * const_a + 127u) >> 8) : const_a;
+                        if (sa == 0u) continue;
+                        if (sa >= 255u) {
+                            drow[x] = sc | 0xff000000u;
+                        } else {
+                            uint32_t dp = drow[x];
+                            uint32_t a1 = sa + (sa >> 7);
+                            uint32_t ia1 = 256u - a1;
+                            uint32_t r = (((sc >> 16) & 0xffu) * a1 + ((dp >> 16) & 0xffu) * ia1) >> 8;
+                            uint32_t g = (((sc >> 8) & 0xffu) * a1 + ((dp >> 8) & 0xffu) * ia1) >> 8;
+                            uint32_t b = ((sc & 0xffu) * a1 + (dp & 0xffu) * ia1) >> 8;
+                            drow[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+                        }
+                    }
+                }
+                if (dscr) p->fb_dirty = true;
+            } else {
+                for (int32_t y = 0; y < dh; y++) {
+                    int32_t py = sy + (y * sh) / dh;
+                    for (int32_t x = 0; x < dw; x++) {
+                        int32_t px = sx + (x * sw) / dw;
+                        uint32_t sc = read_dc_pixel(p, src, px, py);
+                        uint32_t sa = use_src_a ? (((sc >> 24) & 0xffu) * const_a / 255u) : const_a;
+                        if (sa == 0u) continue;
+                        if (sa >= 255u) {
+                            write_dc_pixel(p, dst, dx + x, dy + y, sc);
+                        } else {
+                            uint32_t dc_px = read_dc_pixel(p, dst, dx + x, dy + y);
+                            uint32_t ia = 255u - sa;
+                            uint32_t r = (((sc >> 16) & 0xffu) * sa + ((dc_px >> 16) & 0xffu) * ia) / 255u;
+                            uint32_t g = (((sc >> 8) & 0xffu) * sa + ((dc_px >> 8) & 0xffu) * ia) / 255u;
+                            uint32_t b = ((sc & 0xffu) * sa + (dc_px & 0xffu) * ia) / 255u;
+                            write_dc_pixel(p, dst, dx + x, dy + y, 0xff000000u | (r << 16) | (g << 8) | b);
+                        }
                     }
                 }
             }

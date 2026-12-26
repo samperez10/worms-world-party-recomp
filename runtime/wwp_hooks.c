@@ -131,16 +131,34 @@ bool recomp_cheat_hook(CpuContext* ctx, uint32_t va, void (*orig)(CpuContext*)) 
         return false;
     }
 
-    // 3. Hide desktop red pointer arrow in Esc Pause Menu & Confirm Popup (sub_4310b0)
-    //    while keeping the menu box, text, and hover highlights 100% intact.
+    // 3. Esc Pause Menu & Confirm Popup (sub_4310b0):
+    //    (a) Clear level-triggered BTN_LEFT on any state transition (0->1, 1->2, 2->1)
+    //        and while Confirm Popup is sliding in (c_slide < 0xC000) so tapping
+    //        "Force Sudden Death" or "Quit The Game" never triggers default "No".
+    //    (b) Hide desktop red pointer arrow while keeping menu box, text, and hover highlights intact.
     if (va == 0x004310b0u) {
-        if (p->hide_cursor && wwp_ptr_ok(ctx->ecx, 0x300u)) {
+        if (wwp_ptr_ok(ctx->ecx, 0x300u)) {
             uint32_t session = ctx->ecx;
-            uint32_t saved_state = mem_rd32(ctx->mem, session + 0x2c8u);
-            if (saved_state == 1u || saved_state == 2u) {
-                mem_wr32(ctx->mem, session + 0x2c8u, 0u);
+            uint8_t* mem = ctx->mem;
+            uint32_t saved_state = mem_rd32(mem, session + 0x2c8u);
+            uint32_t app = mem_rd32(mem, 0x00a46130u);
+            int32_t c_slide = (int32_t)mem_rd32(mem, session + 0x2c0u);
+            bool state_changed = (saved_state != p->last_esc_state);
+            if (state_changed) {
+                p->last_esc_state = saved_state;
+            }
+            if (state_changed || (saved_state == 2u && c_slide < 0x0000c000)) {
+                p->mouse_buttons &= ~1u;
+                p->key_state[1] = 0u;
+                if (wwp_ptr_ok(app, 0x68u)) {
+                    uint32_t mb = mem_rd32(mem, app + 0x60u);
+                    mem_wr32(mem, app + 0x60u, mb & ~1u);
+                }
+            }
+            if (p->hide_cursor && (saved_state == 1u || saved_state == 2u)) {
+                mem_wr32(mem, session + 0x2c8u, 0u);
                 orig(ctx);
-                mem_wr32(ctx->mem, session + 0x2c8u, saved_state);
+                mem_wr32(mem, session + 0x2c8u, saved_state);
                 return true;
             }
         }

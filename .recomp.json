@@ -1,0 +1,30 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Worms World Party Remastered",
+  "system": "PC (Windows)",
+  "type": "recomp",
+  "original": {
+    "revision": "1.1.34 (GOG)"
+  },
+  "project": "Worms World Party for Android",
+  "status": "released",
+  "targets": [
+    "Android"
+  ],
+  "approach": "Static x86 PE32-to-C11 recompilation of w2.exe + in-process Landgen.exe with custom Win32/GDI+/D3D9-to-GLES2/miniaudio/Winsock Android ARM64 runtime",
+  "maintainers": [
+    {
+      "name": "samperez10",
+      "link": "https://github.com/samperez10"
+    }
+  ],
+  "tags": [
+    "android",
+    "arm64",
+    "win32",
+    "d3d9",
+    "gles2",
+    "lan"
+  ],
+  "notes": "Native Android ARM64 port of Worms World Party Remastered (GOG v1.1.34) with native 16:9 HD visuals, lossless audio, in-process Landgen map generator, full single-player/hotseat/Wi-Fi LAN multiplayer, touch controls with magnified weapon panel, Bluetooth/USB gamepad support, and automatic on-device saves."
+}

@@ -385,6 +385,7 @@ uint32_t wwp_heap_realloc(WWPProcess* p, uint32_t ptr, uint32_t bytes, bool zero
 bool wwp_heap_free(WWPProcess* p, uint32_t ptr);
 uint32_t wwp_heap_size(WWPProcess* p, uint32_t ptr);
 bool wwp_resolve_path(WWPProcess* p, const char* win_path, bool for_write, char* out, size_t cap);
+void wwp_normalize_win_path(WWPProcess* p, const char* win_path, char* out_rel, size_t cap);
 void wwp_vfs_set_android_assets(WWPProcess* p, void* aasset_mgr, const char* prefix);
 void wwp_vfs_seed_defaults(WWPProcess* p);
 void wwp_vfs_destroy(WWPProcess* p);

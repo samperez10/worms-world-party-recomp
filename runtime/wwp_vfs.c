@@ -103,42 +103,8 @@ static FILE* wwp_mem_fopen_owned(uint8_t* buf, size_t size) {
 #endif
 
 // ---------------- Path Normalization ----------------
-static void wwp_norm_rel(const char* win_path, char* out, size_t cap) {
-    char tmp[1024];
-    size_t n = 0;
-    if (win_path) {
-        for (const char* s = win_path; *s && n + 1 < sizeof(tmp); s++) {
-            tmp[n++] = (*s == '\\') ? '/' : *s;
-        }
-    }
-    tmp[n] = '\0';
-    const char* r = tmp;
-    if (strncasecmp(r, "c:/wwp/", 7) == 0) r += 7;
-    else if (strncasecmp(r, "c:/w2/", 6) == 0) r += 6;
-    else if (strncasecmp(r, "c:/", 3) == 0) r += 3;
-    while (*r == '/') r++;
-
-    char copy[1024];
-    snprintf(copy, sizeof(copy), "%s", r);
-    char* segs[64];
-    int depth = 0;
-    char* saveptr = NULL;
-    for (char* seg = strtok_r(copy, "/", &saveptr); seg; seg = strtok_r(NULL, "/", &saveptr)) {
-        if (seg[0] == '\0' || strcmp(seg, ".") == 0) continue;
-        if (strcmp(seg, "..") == 0) {
-            if (depth > 0) depth--;
-            continue;
-        }
-        if (depth < 64) segs[depth++] = seg;
-    }
-    size_t pos = 0;
-    for (int i = 0; i < depth; i++) {
-        if (i > 0 && pos + 1 < cap) out[pos++] = '/';
-        size_t sl = strlen(segs[i]);
-        if (pos + sl >= cap) sl = cap > pos + 1 ? cap - pos - 1 : 0;
-        if (sl) { memcpy(out + pos, segs[i], sl); pos += sl; }
-    }
-    if (cap > 0) out[pos < cap ? pos : cap - 1] = '\0';
+static void wwp_norm_rel(WWPProcess* p, const char* win_path, char* out, size_t cap) {
+    wwp_normalize_win_path(p, win_path, out, cap);
 }
 
 static void str_to_lower(const char* src, char* dst, size_t cap) {
@@ -450,7 +416,7 @@ static bool vfs_read_raw_exact(WWPProcess* p, const char* win_path, uint8_t** ou
 #ifdef WWP_ANDROID_APP
     if (p->vfs_index) {
         char rel[1024];
-        wwp_norm_rel(win_path, rel, sizeof(rel));
+        wwp_norm_rel(p, win_path, rel, sizeof(rel));
         const WWPAssetEntry* e = index_find((const WWPAssetIndex*)p->vfs_index, rel);
         if (e && !e->is_dir) return android_read_asset_all(p, e, out_buf, out_size);
     }
@@ -461,7 +427,7 @@ static bool vfs_read_raw_exact(WWPProcess* p, const char* win_path, uint8_t** ou
 bool wwp_vfs_read_all(WWPProcess* p, const char* win_path, uint8_t** out_buf, size_t* out_size) {
     if (vfs_read_raw_exact(p, win_path, out_buf, out_size)) return true;
     char rel[1024];
-    wwp_norm_rel(win_path, rel, sizeof(rel));
+    wwp_norm_rel(p, win_path, rel, sizeof(rel));
     if (strncasecmp(rel, "streams/", 8) == 0) {
         char prefixed[1024];
         snprintf(prefixed, sizeof(prefixed), "data/%s", rel);
@@ -497,7 +463,7 @@ FILE* wwp_vfs_open_read(WWPProcess* p, const char* win_path) {
 #ifdef WWP_ANDROID_APP
     if (p->vfs_index) {
         char rel[1024];
-        wwp_norm_rel(win_path, rel, sizeof(rel));
+        wwp_norm_rel(p, win_path, rel, sizeof(rel));
         const WWPAssetEntry* e = index_find((const WWPAssetIndex*)p->vfs_index, rel);
         if (e && !e->is_dir) {
             FILE* fp = android_open_asset_fp(p, e);
@@ -528,7 +494,7 @@ static bool vfs_stat_exact(WWPProcess* p, const char* win_path, bool* out_is_dir
     }
     if (p->vfs_index) {
         char rel[1024];
-        wwp_norm_rel(win_path, rel, sizeof(rel));
+        wwp_norm_rel(p, win_path, rel, sizeof(rel));
         if (rel[0] == '\0') {
             if (out_is_dir) *out_is_dir = true;
             if (out_size) *out_size = 0;
@@ -607,7 +573,7 @@ bool wwp_vfs_list_dir(WWPProcess* p, const char* win_dir,
     WWPDirList dl = {0};
     bool found_any_dir = false;
     char rel[1024];
-    wwp_norm_rel(win_dir, rel, sizeof(rel));
+    wwp_norm_rel(p, win_dir, rel, sizeof(rel));
 
     if (p->save_dir && p->save_dir[0]) {
         char candidate[1024];
@@ -633,6 +599,22 @@ bool wwp_vfs_list_dir(WWPProcess* p, const char* win_dir,
         }
     }
     if (!found_any_dir && dl.count == 0) return false;
+    // Sort alphabetically (case-insensitive) like Windows NTFS FindFirstFile so themes/voices/maps are ordered.
+    for (uint32_t i = 1; i < dl.count; i++) {
+        char* kn = dl.names[i];
+        bool kd = dl.is_dirs[i];
+        uint32_t ks = dl.sizes[i];
+        uint32_t j = i;
+        while (j > 0 && strcasecmp(dl.names[j - 1], kn) > 0) {
+            dl.names[j] = dl.names[j - 1];
+            dl.is_dirs[j] = dl.is_dirs[j - 1];
+            dl.sizes[j] = dl.sizes[j - 1];
+            j--;
+        }
+        dl.names[j] = kn;
+        dl.is_dirs[j] = kd;
+        dl.sizes[j] = ks;
+    }
     *out_names = dl.names;
     *out_is_dirs = dl.is_dirs;
     *out_sizes = dl.sizes;

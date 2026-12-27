@@ -20,6 +20,7 @@ static bool g_verify_saves = false;
 static bool g_test_quit = false;
 static bool g_modes_smoke = false;
 static bool g_modes_e2e = false;
+static bool g_dialog_audit = false;
 static bool g_net_loopback = false;
 static bool g_test_landgen = false;
 static bool g_lan_host = false;
@@ -43,6 +44,7 @@ static bool g_saw_quit_to_menu = false;
 static bool g_saw_clean_exit = false;
 static bool g_modes_ok = false;
 static bool g_modes_e2e_ok = false;
+static bool g_dialog_audit_ok = false;
 static bool g_lan_ok = false;
 
 static void write_ppm(const char* path, const uint32_t* argb, uint32_t w, uint32_t h) {
@@ -695,6 +697,186 @@ static void on_idle(WWPProcess* p) {
             printf("[WWP ModesE2E Summary] menu=%d clouds=%d terrain=%d dm=%d dark_hud=%d train=%d mission=%d custom=%d alive=%d -> %s\n",
                    (int)g_saw_main_menu, (int)clouds_ok, (int)terrain_ok, (int)dm_ok, (int)dark_hud_ok,
                    (int)train_ok, (int)mission_ok, (int)custom_ok, (int)alive, g_modes_e2e_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            p->quit_posted = true;
+            longjmp(g_exit_jmp, 1);
+        }
+        return;
+    }
+
+    if (g_dialog_audit) {
+        skip_intro_ticks(p);
+        static bool cancel_ok = false, delete_ok = false, soil_ok = false, import_ok = false, netcfg_ok = false;
+
+        if (g_idle_ticks == 250) {
+            // 1. Options screen
+            click_window_center(p, find_visible_button(p, 1004u, "Config"), true);
+        } else if (g_idle_ticks == 252) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 300) {
+            // 2. Options -> Edit Team (id=1064)
+            click_window_center(p, find_visible_button(p, 1064u, NULL), true);
+        } else if (g_idle_ticks == 302) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 340) {
+            save_shot("dlg_00_team_editor.ppm");
+            // Click Randomize Team Name (?) next to El Capitan (282, 67) so the team is genuinely modified
+            wwp_inject_mouse_move(p, 282, 67);
+            wwp_inject_mouse_button(p, 0, true, 282, 67);
+        } else if (g_idle_ticks == 342) {
+            wwp_inject_mouse_button(p, 0, false, 282, 67);
+        } else if (g_idle_ticks == 355) {
+            // 3. Team Editor -> Cancel X (DLG 305, odd width 279x206)
+            wwp_inject_mouse_move(p, 40, 445);
+            wwp_inject_mouse_button(p, 0, true, 40, 445);
+        } else if (g_idle_ticks == 357) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 395) {
+            WWPWindow* yes_b = find_visible_button(p, 1462u, "Yes");
+            WWPWindow* no_b = find_visible_button(p, 1568u, "No");
+            WWPWindow* dlg = (yes_b && yes_b->parent) ? NULL : NULL;
+            for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+                if (p->windows[i].used && p->windows[i].visible && p->windows[i].is_dialog &&
+                    p->windows[i].w == 279 && p->windows[i].h == 206) { dlg = &p->windows[i]; break; }
+            }
+            // Verify centered at x=180 (not shifted to 181 by post-OnInitDialog CenterWindow) and non-overlapping Yes/No
+            cancel_ok = (dlg != NULL && dlg->x == 180 && dlg->y == 137 &&
+                         yes_b != NULL && no_b != NULL && (yes_b->x + yes_b->w <= no_b->x));
+            printf("[WWP Dialogs] Team Cancel (DLG 305): dlg=(%d,%d %dx%d) yes_r=%d no_l=%d -> %s\n",
+                   dlg ? dlg->x : -1, dlg ? dlg->y : -1, dlg ? dlg->w : 0, dlg ? dlg->h : 0,
+                   yes_b ? (yes_b->x + yes_b->w) : -1, no_b ? no_b->x : -1, cancel_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("dlg_01_team_cancel.ppm");
+            if (no_b) click_window_center(p, no_b, true);
+        } else if (g_idle_ticks == 397) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 440) {
+            // 4. Team Editor -> Delete Team (DLG 129, odd height 314x211)
+            wwp_inject_mouse_move(p, 595, 380);
+            wwp_inject_mouse_button(p, 0, true, 595, 380);
+        } else if (g_idle_ticks == 442) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 485) {
+            WWPWindow* yes_b = find_visible_button(p, 1002u, NULL);
+            WWPWindow* no_b = find_visible_button(p, 1000u, NULL);
+            WWPWindow* dlg = NULL;
+            for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+                if (p->windows[i].used && p->windows[i].visible && p->windows[i].is_dialog &&
+                    p->windows[i].w == 314 && p->windows[i].h == 211) { dlg = &p->windows[i]; break; }
+            }
+            delete_ok = (dlg != NULL && dlg->x == 163 && dlg->y == 134 &&
+                         yes_b != NULL && no_b != NULL && (yes_b->x + yes_b->w <= no_b->x));
+            printf("[WWP Dialogs] Team Delete (DLG 129): dlg=(%d,%d %dx%d) -> %s\n",
+                   dlg ? dlg->x : -1, dlg ? dlg->y : -1, dlg ? dlg->w : 0, dlg ? dlg->h : 0,
+                   delete_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("dlg_02_team_delete.ppm");
+            if (no_b) click_window_center(p, no_b, true);
+        } else if (g_idle_ticks == 487) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 530) {
+            // Exit Team Editor -> Cancel -> Yes
+            wwp_inject_mouse_move(p, 40, 445);
+            wwp_inject_mouse_button(p, 0, true, 40, 445);
+        } else if (g_idle_ticks == 532) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 570) {
+            WWPWindow* yes_b = find_visible_button(p, 1462u, "Yes");
+            if (yes_b) click_window_center(p, yes_b, true);
+        } else if (g_idle_ticks == 572) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 620) {
+            // 5. Options -> Terrain Editor (id=1057)
+            click_window_center(p, find_visible_button(p, 1057u, NULL), true);
+        } else if (g_idle_ticks == 622) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 680) {
+            // 6. Terrain Editor -> Soil Theme Cycle (id=1338; regression for FindFirstFileA("*.*") & 0xC0000417 crash)
+            WWPWindow* soil_b = find_visible_button(p, 1338u, NULL);
+            if (soil_b) click_window_center(p, soil_b, true);
+        } else if (g_idle_ticks == 682) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 730) {
+            // Clicking soil button must stay in Terrain Editor and have run landgen cleanly
+            WWPWindow* soil_b = find_visible_button(p, 1338u, NULL);
+            soil_ok = (soil_b != NULL && p->landgen_runs >= 10u);
+            printf("[WWP Dialogs] Terrain Soil (id=1338): still_open=%d landgen_runs=%u -> %s\n",
+                   soil_b != NULL, p->landgen_runs, soil_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("dlg_03_terrain_soil.ppm");
+        } else if (g_idle_ticks == 780) {
+            // 7. Terrain Editor -> Import (x=105, y=155 -> DLG 287, odd 213x211)
+            wwp_inject_mouse_move(p, 105, 155);
+            wwp_inject_mouse_button(p, 0, true, 105, 155);
+        } else if (g_idle_ticks == 782) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 830) {
+            WWPWindow* dlg = NULL;
+            for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+                if (p->windows[i].used && p->windows[i].visible && p->windows[i].is_dialog &&
+                    p->windows[i].w == 213 && p->windows[i].h == 211) { dlg = &p->windows[i]; break; }
+            }
+            import_ok = (dlg != NULL && dlg->x == 213 && dlg->y == 134);
+            printf("[WWP Dialogs] Terrain Import (DLG 287): dlg=(%d,%d %dx%d) -> %s\n",
+                   dlg ? dlg->x : -1, dlg ? dlg->y : -1, dlg ? dlg->w : 0, dlg ? dlg->h : 0,
+                   import_ok ? "PASS" : "FAIL");
+            fflush(stdout);
+            save_shot("dlg_04_terrain_import.ppm");
+            // Close DLG 287 by clicking Cancel inside the import dialog (not Terrain Editor's Exit!)
+            WWPWindow* can_b = NULL;
+            if (dlg) {
+                for (int i = 0; i < WWP_MAX_WINDOWS; i++) {
+                    WWPWindow* w = &p->windows[i];
+                    if (w->used && w->visible && w->parent == dlg->hwnd && w->ctrl_id == 2u) { can_b = w; break; }
+                }
+            }
+            if (can_b) click_window_center(p, can_b, true);
+            else wwp_inject_key(p, 0x1bu, true);
+        } else if (g_idle_ticks == 832) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+            wwp_inject_key(p, 0x1bu, false);
+        } else if (g_idle_ticks == 880) {
+            // Exit Terrain Editor (id=2 or 49000)
+            WWPWindow* ex = find_visible_button(p, 2u, NULL);
+            if (!ex) ex = find_visible_button(p, 49000u, NULL);
+            click_window_center(p, ex, true);
+        } else if (g_idle_ticks == 882) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 930) {
+            // Back from Options to Main Menu (bottom-left red X)
+            WWPWindow* back = find_visible_button(p, 1059u, NULL);
+            if (back) click_window_center(p, back, true);
+            else { wwp_inject_mouse_move(p, 40, 445); wwp_inject_mouse_button(p, 0, true, 40, 445); }
+        } else if (g_idle_ticks == 932) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 980) {
+            // 8. Main Menu -> Network -> WormNET Configuration
+            click_window_center(p, find_visible_button(p, 1001u, "Network"), true);
+        } else if (g_idle_ticks == 982) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 1035) {
+            // Click "Configuration" under WORMNET (470, 255)
+            wwp_inject_mouse_move(p, 470, 255);
+            wwp_inject_mouse_button(p, 0, true, 470, 255);
+        } else if (g_idle_ticks == 1037) {
+            wwp_inject_mouse_button(p, 0, false, p->mouse_x, p->mouse_y);
+        } else if (g_idle_ticks == 1085) {
+            save_shot("dlg_05_net_config.ppm");
+            WWPWindow* dlg = NULL;
+            for (int i = WWP_MAX_WINDOWS - 1; i >= 0; i--) {
+                if (p->windows[i].used && p->windows[i].visible && p->windows[i].is_dialog) {
+                    dlg = &p->windows[i]; break;
+                }
+            }
+            // Verify Network Config dialog opened (controls >= 10 and visible)
+            netcfg_ok = (dlg != NULL && dlg->w == 640 && dlg->h == 480);
+            printf("[WWP Dialogs] Network Config: dlg=(%d,%d %dx%d) -> %s\n",
+                   dlg ? dlg->x : -1, dlg ? dlg->y : -1, dlg ? dlg->w : 0, dlg ? dlg->h : 0,
+                   netcfg_ok ? "PASS" : "FAIL");
+            g_dialog_audit_ok = cancel_ok && delete_ok && soil_ok && import_ok && netcfg_ok;
+            printf("[WWP Dialogs Summary] cancel=%d delete=%d soil=%d import=%d netcfg=%d -> %s\n",
+                   (int)cancel_ok, (int)delete_ok, (int)soil_ok, (int)import_ok, (int)netcfg_ok,
+                   g_dialog_audit_ok ? "PASS" : "FAIL");
             fflush(stdout);
             p->quit_posted = true;
             longjmp(g_exit_jmp, 1);
@@ -1563,6 +1745,7 @@ static int run_session(const char* game_dir, const char* save_dir) {
     if (g_test_quit) return (g_saw_main_menu && g_saw_clean_exit) ? 0 : 1;
     if (g_modes_smoke) return g_modes_ok ? 0 : 1;
     if (g_modes_e2e) return g_modes_e2e_ok ? 0 : 1;
+    if (g_dialog_audit) return g_dialog_audit_ok ? 0 : 1;
     if (g_lan_host || g_lan_client) return g_lan_ok ? 0 : 1;
     if (g_playtest) {
         bool ok = g_saw_main_menu && g_saw_match && lg_runs >= 1u && g_saw_esc && g_saw_confirm && g_saw_quit_to_menu;
@@ -1635,6 +1818,7 @@ int main(int argc, char** argv) {
         else if (!strcmp(argv[i], "--quit") && i + 1 < argc) { g_test_quit = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--modes-smoke") && i + 1 < argc) { g_modes_smoke = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--modes-e2e") && i + 1 < argc) { g_modes_e2e = true; game_dir = argv[++i]; }
+        else if (!strcmp(argv[i], "--dialog-audit") && i + 1 < argc) { g_dialog_audit = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--lan-host") && i + 1 < argc) { g_lan_host = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--lan-client") && i + 1 < argc) { g_lan_client = true; game_dir = argv[++i]; }
         else if (!strcmp(argv[i], "--lan-e2e") && i + 1 < argc) { g_lan_e2e = true; game_dir = argv[++i]; }

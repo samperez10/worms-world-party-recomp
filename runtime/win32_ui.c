@@ -842,6 +842,9 @@ void wwp_ui_get_window_origin(WWPProcess* p, uint32_t hwnd, int32_t* out_x, int3
         WWPWindow* w = find_win(p, cur);
         if (!w) break;
         if (w->hwnd != p->main_hwnd) { ox += w->x; oy += w->y; }
+        // In Win32, only WS_CHILD (0x40000000) coordinates are relative to the parent;
+        // WS_POPUP/overlapped dialogs are in screen coordinates (their parent is an owner).
+        if (!(w->style & 0x40000000u)) break;
         cur = w->parent;
     }
     if (out_x) *out_x = ox;
@@ -2322,10 +2325,10 @@ bool wwp_user32_call(WWPProcess* p, const char* name) {
         int32_t px_dy  = (dy  * dlu_by + (dy  >= 0 ? 4 : -4)) / 8;
         int32_t px_dcx = (dcx * dlu_bx + (dcx >= 0 ? 2 : -2)) / 4;
         int32_t px_dcy = (dcy * dlu_by + (dcy >= 0 ? 4 : -4)) / 8;
-        if (px_dcx > 0 && px_dcy > 0 && px_dcx < 600 && px_dcy < 440 && px_dx == 0 && px_dy == 0) {
-            px_dx = (640 - px_dcx) / 2;
-            px_dy = (480 - px_dcy) / 2;
-        }
+        // Authentic Win32: keep template origin (0,0) before WM_INITDIALOG!
+        // CBaseDlg::OnInitDialog centers the dialog via SetWindowPos BEFORE doubling HD
+        // child coordinates, and MFC CheckAutoCenter() skips post-init CenterWindow() only
+        // when the dialog actually moved away from its pre-WM_INITDIALOG position.
         printf("[WWP Dialog] Creating %s dialog (id=%u, %dx%d @ %d,%d, controls=%u, title='%s')\n",
                modal ? "modal" : "modeless", tmpl_arg < 0x10000u ? tmpl_arg : 0u, px_dcx, px_dcy, px_dx, px_dy, cdit, dlg_title);
         fflush(stdout);

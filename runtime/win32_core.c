@@ -170,23 +170,49 @@ static bool resolve_ci_under(const char* root, const char* rel, char* out, size_
     return true;
 }
 
-bool wwp_resolve_path(WWPProcess* p, const char* win_path, bool for_write, char* out, size_t cap) {
-    if (!win_path || !win_path[0]) return false;
-    char rel[1024];
+void wwp_normalize_win_path(WWPProcess* p, const char* win_path, char* out_rel, size_t cap) {
+    char tmp[1024];
     size_t n = 0;
-    for (const char* s = win_path; *s && n + 1 < sizeof(rel); s++) {
-        rel[n++] = (*s == '\\') ? '/' : *s;
+    if (win_path) {
+        for (const char* s = win_path; *s && n + 1 < sizeof(tmp); s++) {
+            tmp[n++] = (*s == '\\') ? '/' : *s;
+        }
     }
-    rel[n] = '\0';
+    tmp[n] = '\0';
 
-    // Strip leading C:/WWP/ or C:/W2/ or C:/ and collapse //, /./, and ..
-    const char* raw_r = rel;
-    if (strncasecmp(raw_r, "c:/wwp/", 7) == 0) raw_r += 7;
-    else if (strncasecmp(raw_r, "c:/w2/", 6) == 0) raw_r += 6;
-    else if (strncasecmp(raw_r, "c:/", 3) == 0) raw_r += 3;
+    char combined[1024];
+    const char* raw_r = tmp;
+    bool is_abs = false;
+    if (strncasecmp(raw_r, "c:/wwp", 6) == 0 && (raw_r[6] == '\0' || raw_r[6] == '/')) {
+        raw_r += 6; is_abs = true;
+    } else if (strncasecmp(raw_r, "c:/w2", 5) == 0 && (raw_r[5] == '\0' || raw_r[5] == '/')) {
+        raw_r += 5; is_abs = true;
+    } else if (raw_r[0] && raw_r[1] == ':') {
+        raw_r += 2; is_abs = true;
+    } else if (raw_r[0] == '/') {
+        is_abs = true;
+    }
+
+    if (!is_abs && p && p->cur_dir[0]) {
+        char cd[512];
+        size_t cn = 0;
+        for (const char* s = p->cur_dir; *s && cn + 1 < sizeof(cd); s++) {
+            cd[cn++] = (*s == '\\') ? '/' : *s;
+        }
+        cd[cn] = '\0';
+        const char* cr = cd;
+        if (strncasecmp(cr, "c:/wwp", 6) == 0 && (cr[6] == '\0' || cr[6] == '/')) cr += 6;
+        else if (strncasecmp(cr, "c:/w2", 5) == 0 && (cr[5] == '\0' || cr[5] == '/')) cr += 5;
+        else if (cr[0] && cr[1] == ':') cr += 2;
+        while (*cr == '/') cr++;
+        if (cr[0]) {
+            snprintf(combined, sizeof(combined), "%s/%s", cr, raw_r);
+            raw_r = combined;
+        }
+    }
     while (*raw_r == '/') raw_r++;
 
-    char norm_copy[1024], norm_rel[1024];
+    char norm_copy[1024];
     snprintf(norm_copy, sizeof(norm_copy), "%s", raw_r);
     char* segs[64];
     int depth = 0;
@@ -198,13 +224,41 @@ bool wwp_resolve_path(WWPProcess* p, const char* win_path, bool for_write, char*
     }
     size_t np = 0;
     for (int i = 0; i < depth; i++) {
-        if (i > 0 && np + 1 < sizeof(norm_rel)) norm_rel[np++] = '/';
+        if (i > 0 && np + 1 < cap) out_rel[np++] = '/';
         size_t sl = strlen(segs[i]);
-        if (np + sl >= sizeof(norm_rel)) sl = sizeof(norm_rel) - np - 1;
-        memcpy(norm_rel + np, segs[i], sl);
-        np += sl;
+        if (np + sl >= cap) sl = cap > np + 1 ? cap - np - 1 : 0;
+        if (sl) { memcpy(out_rel + np, segs[i], sl); np += sl; }
     }
-    norm_rel[np] = '\0';
+    if (cap > 0) out_rel[np < cap ? np : cap - 1] = '\0';
+}
+
+static bool wwp_set_cur_dir(WWPProcess* p, const char* win_dir) {
+    if (!win_dir || !win_dir[0]) { p->last_error = 3u; return false; }
+    char rel[1024];
+    wwp_normalize_win_path(p, win_dir, rel, sizeof(rel));
+    if (rel[0]) {
+        char abs_check[1024];
+        snprintf(abs_check, sizeof(abs_check), "C:\\WWP\\%s", rel);
+        bool is_dir = false;
+        if (!wwp_vfs_stat(p, abs_check, &is_dir, NULL) || !is_dir) {
+            p->last_error = 3u; // ERROR_PATH_NOT_FOUND
+            return false;
+        }
+        char win_rel[512];
+        size_t i = 0;
+        for (; rel[i] && i + 1 < sizeof(win_rel); i++) win_rel[i] = (rel[i] == '/') ? '\\' : rel[i];
+        win_rel[i] = '\0';
+        snprintf(p->cur_dir, sizeof(p->cur_dir), "C:\\WWP\\%s", win_rel);
+    } else {
+        snprintf(p->cur_dir, sizeof(p->cur_dir), "C:\\WWP");
+    }
+    return true;
+}
+
+bool wwp_resolve_path(WWPProcess* p, const char* win_path, bool for_write, char* out, size_t cap) {
+    if (!win_path || !win_path[0]) return false;
+    char norm_rel[1024];
+    wwp_normalize_win_path(p, win_path, norm_rel, sizeof(norm_rel));
     const char* r = norm_rel;
 
     if (p->save_dir && p->save_dir[0]) {
@@ -1002,11 +1056,34 @@ static bool wwp_ini_write_value(WWPProcess* p, const char* file, const char* app
     return ok;
 }
 
+static bool win32_wildcard_match(const char* pat, const char* nm) {
+    if (!pat || !pat[0] || !strcmp(pat, "*") || !strcmp(pat, "*.*")) return true;
+    if (fnmatch(pat, nm, FNM_CASEFOLD) == 0) return true;
+    size_t plen = strlen(pat);
+    if (plen >= 2 && pat[plen - 2] == '.' && pat[plen - 1] == '*') {
+        // Win32 FindFirstFile: "foo.*" also matches "foo" without a dot/extension.
+        char trimmed[128];
+        size_t copy = plen - 2;
+        if (copy >= sizeof(trimmed)) copy = sizeof(trimmed) - 1;
+        memcpy(trimmed, pat, copy);
+        trimmed[copy] = '\0';
+        if (fnmatch(trimmed, nm, FNM_CASEFOLD) == 0) return true;
+    } else if (plen >= 1 && pat[plen - 1] == '.' && strchr(nm, '.') == NULL) {
+        char trimmed[128];
+        size_t copy = plen - 1;
+        if (copy >= sizeof(trimmed)) copy = sizeof(trimmed) - 1;
+        memcpy(trimmed, pat, copy);
+        trimmed[copy] = '\0';
+        if (fnmatch(trimmed, nm, FNM_CASEFOLD) == 0) return true;
+    }
+    return false;
+}
+
 static bool fill_find_data(WWPProcess* p, WWPFindSlot* fs, uint32_t data_va) {
     while (fs->index < fs->count) {
         uint32_t idx = fs->index++;
         const char* nm = fs->entries[idx];
-        if (fnmatch(fs->pattern, nm, FNM_CASEFOLD) != 0) continue;
+        if (!win32_wildcard_match(fs->pattern, nm)) continue;
         memset(p->cpu.mem + data_va, 0, 320);
         uint32_t attrs = (fs->is_dirs && fs->is_dirs[idx]) ? 0x10u : 0x80u;
         mem_wr32(p->cpu.mem, data_va + 0u, attrs);
@@ -1230,12 +1307,17 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
     }
     if (!strcmp(name, "GetCurrentDirectoryA")) {
         uint32_t sz = wwp_arg(c, 0), buf = wwp_arg(c, 1);
-        const char* d = "C:\\WWP";
+        const char* d = p->cur_dir[0] ? p->cur_dir : "C:\\WWP";
         if (buf && sz > 0) snprintf((char*)(c->mem + buf), sz, "%s", d);
         wwp_ret(c, 2, (uint32_t)strlen(d));
         return true;
     }
-    if (!strcmp(name, "SetCurrentDirectoryA")) { wwp_ret(c, 1, 1u); return true; }
+    if (!strcmp(name, "SetCurrentDirectoryA")) {
+        uint32_t dir_va = wwp_arg(c, 0);
+        const char* dir = dir_va ? (const char*)(c->mem + dir_va) : "";
+        wwp_ret(c, 1, wwp_set_cur_dir(p, dir) ? 1u : 0u);
+        return true;
+    }
     if (!strcmp(name, "GetWindowsDirectoryA")) {
         uint32_t buf = wwp_arg(c, 0), sz = wwp_arg(c, 1);
         if (buf && sz > 0) snprintf((char*)(c->mem + buf), sz, "C:\\WINDOWS");
@@ -1903,7 +1985,11 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
         const char* s = src ? (const char*)(c->mem + src) : "";
         char full[512];
         if (s[0] && s[1] == ':') snprintf(full, sizeof(full), "%s", s);
-        else snprintf(full, sizeof(full), "C:\\WWP\\%s", s);
+        else {
+            const char* cd = p->cur_dir[0] ? p->cur_dir : "C:\\WWP";
+            if (s[0] == '\\' || s[0] == '/') snprintf(full, sizeof(full), "C:%s", s);
+            else snprintf(full, sizeof(full), "%s\\%s", cd, s);
+        }
         if (dst && sz > 0) snprintf((char*)(c->mem + dst), sz, "%s", full);
         if (fp_va && dst) {
             char* sl = strrchr((char*)(c->mem + dst), '\\');
@@ -2376,6 +2462,7 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
     }
     if (!strcmp(name, "SetCurrentDirectoryW")) {
         uint32_t src = wwp_arg(c, 0);
+        bool ok = false;
         if (src) {
             char tmp[512] = {0};
             for (int i = 0; i < 511; i++) {
@@ -2383,9 +2470,9 @@ bool wwp_kernel32_call(WWPProcess* p, const char* name) {
                 tmp[i] = (char)(ch & 0xffu);
                 if (!ch) break;
             }
-            snprintf(p->cur_dir, sizeof(p->cur_dir), "%s", tmp);
+            ok = wwp_set_cur_dir(p, tmp);
         }
-        wwp_ret(c, 1, 1u);
+        wwp_ret(c, 1, ok ? 1u : 0u);
         return true;
     }
     if (!strcmp(name, "GetSystemDirectoryW")) {

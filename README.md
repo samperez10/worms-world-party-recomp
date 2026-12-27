@@ -10,7 +10,7 @@ Native **Android ARM64** port of **Worms World Party Remastered**, built for smo
 
 | Main Menu | In-Match Gameplay |
 | :---: | :---: |
-| <img src="docs/screenshots/main_menu.png" alt="Worms World Party Android Main Menu" height="240" /> | <img src="docs/screenshots/in_match.png" alt="Worms World Party Android In-Match Gameplay" height="240" /> |
+| <img src="docs/screenshots/main_menu.png" alt="Worms World Party Android Main Menu" height="240" /> | <img src="docs/screenshots/in_match_touch.png" alt="Worms World Party Android In-Match Gameplay" height="240" /> |
 
 ---
 
